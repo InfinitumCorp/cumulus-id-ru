@@ -11,6 +11,16 @@ Cumulus://ID for Russian accounts, at **https://ru-id.cumuluscloud.app**, on the
 
 Not to be confused with `ru.id.cumuluscloud.app`, which is a mirror that forwards to the US issuer.
 
+## Encryption (inf512-v1)
+
+Dumps and the signing key are encrypted at rest; see `SECURITY-ENCRYPTION.md` for what is and is not covered. Ship the tool with the script:
+
+```
+{ echo "INF512_TAR_B64=$(tar -cz -C tools/inf512 cli.mjs inf512.mjs | base64 -w0)"; cat scripts/setup.sh; } | ssh cumulus-id-russia 'bash -s'
+```
+
+Tests: `node --test tools/inf512/inf512.test.mjs`. Back up `/etc/cumulus-id/inf512-master.key` somewhere safe: without it the sealed dumps and signing key cannot be opened.
+
 ## Scripts
 
 - `scripts/setup.sh`: run on the server (`ssh cumulus-id-russia 'bash -s' < scripts/setup.sh`). Safe to re-run; bump `SHA` to upgrade.
