@@ -29,7 +29,9 @@ jobs:
         with:
           node-version: 24
       - name: unit tests (frozen KAT vectors + call path)
-        run: node --test test/
+        # Explicit file paths: on Node 24 `node --test test/` can resolve the
+        # directory as a module ("Cannot find module .../test"). Node >=26 accepts it.
+        run: node --test test/*.test.mjs
       - name: end-to-end harness (stubbed pg_dump)
         run: bash test/harness.sh
   live:
