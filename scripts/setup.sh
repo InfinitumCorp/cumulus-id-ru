@@ -86,6 +86,28 @@ for bad in ANTHROPIC_API_KEY OMNIROUTE_API_KEY RESEND_API_KEY TWILIO_AUTH_TOKEN 
   fi
 done
 
+# inf512-v1 master key for the sealed database backups: 64 random bytes, hex.
+# Generated here once, root-only, never printed or copied off the server (same
+# handling as the OIDC signing key). The service itself does not need it; only
+# the backup job does, via /run at dump time.
+if ! sudo test -f /etc/cumulus-id/inf512-master-key; then
+  sudo sh -c "node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > /etc/cumulus-id/inf512-master-key"
+fi
+sudo chmod 600 /etc/cumulus-id/inf512-master-key
+
+# Backup sealer: this repo at a pinned commit (scripts/inf512-backup.mjs plus the
+# vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
+INF512_SRC_SHA=c86b569b24b44783587c9b031783c7fd1882fdc4
+INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
+if ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+  sudo rm -rf "$INF512_REL"; sudo mkdir -p "$INF512_REL"
+  curl -fsSL "https://codeload.github.com/InfinitumCorp/cumulus-id-ru/tar.gz/$INF512_SRC_SHA" \
+    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner scripts third_party
+  sudo chown -R root:root "$INF512_REL"; sudo chmod -R a+rX "$INF512_REL"
+fi
+sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
+log "inf512 backup sealer $INF512_SRC_SHA"
+
 # The key is one line of JSON. At each start root copies it to /run (readable only by the service user)
 # and the service reads it into its own environment, so it never sits in a unit file or the env file.
 sudo tee /etc/systemd/system/cumulus-id.service >/dev/null <<EOF
@@ -113,16 +135,22 @@ PrivateTmp=true
 WantedBy=multi-user.target
 EOF
 # Nightly dump of the Cumulus://ID database next to the other data (also on the daily disk snapshots).
+# The dump is sealed with inf512-v1 (AES-256-XTS + HMAC-SHA-512, 512-bit key material) before it is
+# written, so the snapshots carry ciphertext only. Pre-existing plaintext dumps from older runs are
+# sealed in place by the same job and their plaintext originals removed. Restoring:
+#   INF512_MASTER_KEY=$(sudo cat /etc/cumulus-id/inf512-master-key) \
+#     node /opt/cumulus-id/current/scripts/inf512-backup.mjs open <file.dump.inf5> restored.dump
 sudo install -d -o cumulusid -g cumulusid -m 0700 /var/lib/cumulus-id/backups
 sudo tee /etc/systemd/system/cumulus-id-backup.service >/dev/null <<'UNIT'
 [Unit]
-Description=Cumulus://ID (Russia) database dump
+Description=Cumulus://ID (Russia) sealed database dump (inf512-v1)
 After=postgresql.service
 
 [Service]
 Type=oneshot
 User=cumulusid
-ExecStart=/bin/sh -c 'pg_dump -h /var/run/postgresql -Fc cumulus_id > /var/lib/cumulus-id/backups/cumulus_id-$(date -u +%%Y%%m%%d).dump && find /var/lib/cumulus-id/backups -name "cumulus_id-*.dump" -mtime +7 -delete'
+ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/inf512-master-key /run/inf512-master-key'
+ExecStart=/bin/sh -c 'INF512_MASTER_KEY=$$(cat /run/inf512-master-key) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs backup'
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup.timer >/dev/null <<'UNIT'
 [Unit]
