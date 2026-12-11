@@ -56,29 +56,10 @@ sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
-if ! sudo test -f /etc/cumulus-id/oidc-signing-key.jwk && ! sudo test -f /etc/cumulus-id/oidc-signing-key.jwk.inf5; then
+if ! sudo test -f /etc/cumulus-id/oidc-signing-key.jwk; then
   sudo /usr/local/bin/node "$REL/apps/spectre/scripts/generate-oidc-key.mjs" /etc/cumulus-id/oidc-signing-key.jwk | grep -v '^  npx' || true
 fi
-sudo test ! -f /etc/cumulus-id/oidc-signing-key.jwk || sudo chmod 600 /etc/cumulus-id/oidc-signing-key.jwk
-
-# inf512-v1 (see SECURITY-ENCRYPTION.md): 512-bit master key, generated here once, root-only, never printed.
-# The tool is this repo's tools/inf512, shipped as INF512_TAR_B64 (see README) or already installed.
-INF512=/opt/cumulus-id/inf512
-if [ -n "${INF512_TAR_B64:-}" ]; then
-  sudo install -d -m 0755 "$INF512"
-  echo "$INF512_TAR_B64" | base64 -d | sudo tar -xz -C "$INF512" --no-same-owner
-fi
-sudo test -f "$INF512/cli.mjs" || { echo "[cumulus-id] $INF512/cli.mjs missing: pass INF512_TAR_B64 (see README)" >&2; exit 1; }
-sudo test -f /etc/cumulus-id/inf512-master.key || sudo /usr/local/bin/node "$INF512/cli.mjs" genkey /etc/cumulus-id/inf512-master.key
-sudo chmod 400 /etc/cumulus-id/inf512-master.key
-export INF512_MASTER_KEY_FILE=/etc/cumulus-id/inf512-master.key
-# Signing key at rest: AES-256-GCM record. The plaintext copy is removed only after the sealed copy opens.
-if sudo test -f /etc/cumulus-id/oidc-signing-key.jwk && ! sudo test -f /etc/cumulus-id/oidc-signing-key.jwk.inf5; then
-  sudo -E /usr/local/bin/node "$INF512/cli.mjs" seal-record cumulus-id-ru oidc-key signing /etc/cumulus-id/oidc-signing-key.jwk /etc/cumulus-id/oidc-signing-key.jwk.inf5
-  sudo -E /usr/local/bin/node "$INF512/cli.mjs" open-record cumulus-id-ru oidc-key signing /etc/cumulus-id/oidc-signing-key.jwk.inf5 - | sudo cmp -s - /etc/cumulus-id/oidc-signing-key.jwk \
-    && sudo rm -f /etc/cumulus-id/oidc-signing-key.jwk \
-    || { echo "[cumulus-id] sealed signing key did not verify; plaintext kept" >&2; sudo rm -f /etc/cumulus-id/oidc-signing-key.jwk.inf5; }
-fi
+sudo chmod 600 /etc/cumulus-id/oidc-signing-key.jwk
 
 # Settings (no secrets here). The cookie stays on this host so it never mixes with id.cumuluscloud.app.
 sudo tee /etc/cumulus-id/env >/dev/null <<EOF
@@ -105,6 +86,28 @@ for bad in ANTHROPIC_API_KEY OMNIROUTE_API_KEY RESEND_API_KEY TWILIO_AUTH_TOKEN 
   fi
 done
 
+# inf512-v1 master key for the sealed database backups: 64 random bytes, hex.
+# Generated here once, root-only, never printed or copied off the server (same
+# handling as the OIDC signing key). The service itself does not need it; only
+# the backup job does, via /run at dump time.
+if ! sudo test -f /etc/cumulus-id/inf512-master-key; then
+  sudo sh -c "node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > /etc/cumulus-id/inf512-master-key"
+fi
+sudo chmod 600 /etc/cumulus-id/inf512-master-key
+
+# Backup sealer: this repo at a pinned commit (scripts/inf512-backup.mjs plus the
+# vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
+INF512_SRC_SHA=c86b569b24b44783587c9b031783c7fd1882fdc4
+INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
+if ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+  sudo rm -rf "$INF512_REL"; sudo mkdir -p "$INF512_REL"
+  curl -fsSL "https://codeload.github.com/InfinitumCorp/cumulus-id-ru/tar.gz/$INF512_SRC_SHA" \
+    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner scripts third_party
+  sudo chown -R root:root "$INF512_REL"; sudo chmod -R a+rX "$INF512_REL"
+fi
+sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
+log "inf512 backup sealer $INF512_SRC_SHA"
+
 # The key is one line of JSON. At each start root copies it to /run (readable only by the service user)
 # and the service reads it into its own environment, so it never sits in a unit file or the env file.
 sudo tee /etc/systemd/system/cumulus-id.service >/dev/null <<EOF
@@ -118,7 +121,7 @@ User=cumulusid
 Group=cumulusid
 WorkingDirectory=/opt/cumulus-id/current/apps/spectre
 EnvironmentFile=/etc/cumulus-id/env
-ExecStartPre=+/bin/sh -c 'umask 077; if [ -f /etc/cumulus-id/oidc-signing-key.jwk.inf5 ]; then INF512_MASTER_KEY_FILE=/etc/cumulus-id/inf512-master.key /usr/local/bin/node /opt/cumulus-id/inf512/cli.mjs open-record cumulus-id-ru oidc-key signing /etc/cumulus-id/oidc-signing-key.jwk.inf5 /run/cumulus-id-key.jwk; else cp /etc/cumulus-id/oidc-signing-key.jwk /run/cumulus-id-key.jwk; fi; chown cumulusid:cumulusid /run/cumulus-id-key.jwk; chmod 0400 /run/cumulus-id-key.jwk'
+ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/oidc-signing-key.jwk /run/cumulus-id-key.jwk'
 ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node src/server/main.ts'
 Restart=always
 RestartSec=2
@@ -132,19 +135,22 @@ PrivateTmp=true
 WantedBy=multi-user.target
 EOF
 # Nightly dump of the Cumulus://ID database next to the other data (also on the daily disk snapshots).
+# The dump is sealed with inf512-v1 (AES-256-XTS + HMAC-SHA-512, 512-bit key material) before it is
+# written, so the snapshots carry ciphertext only. Pre-existing plaintext dumps from older runs are
+# sealed in place by the same job and their plaintext originals removed. Restoring:
+#   INF512_MASTER_KEY=$(sudo cat /etc/cumulus-id/inf512-master-key) \
+#     node /opt/cumulus-id/current/scripts/inf512-backup.mjs open <file.dump.inf5> restored.dump
 sudo install -d -o cumulusid -g cumulusid -m 0700 /var/lib/cumulus-id/backups
 sudo tee /etc/systemd/system/cumulus-id-backup.service >/dev/null <<'UNIT'
 [Unit]
-Description=Cumulus://ID (Russia) database dump (inf512-v1 sealed)
+Description=Cumulus://ID (Russia) sealed database dump (inf512-v1)
 After=postgresql.service
 
 [Service]
 Type=oneshot
 User=cumulusid
-# root hands the master key to the service as a credential; it is not readable by other users
-LoadCredential=inf512:/etc/cumulus-id/inf512-master.key
-Environment=INF512_MASTER_KEY_FILE=%d/inf512
-ExecStart=/bin/sh -c 'set -e; cd /var/lib/cumulus-id/backups; n=cumulus_id-$(date -u +%%Y%%m%%d).dump; trap "rm -f $$n.plain $$n.inf5.tmp" EXIT; pg_dump -h /var/run/postgresql -Fc cumulus_id > $$n.plain; /usr/local/bin/node /opt/cumulus-id/inf512/cli.mjs seal cumulus-id-ru backup $$n $$n.plain $$n.inf5.tmp; mv $$n.inf5.tmp $$n.inf5; find . -name "cumulus_id-*.dump*" -mtime +7 -delete'
+ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/inf512-master-key /run/inf512-master-key'
+ExecStart=/bin/sh -c 'INF512_MASTER_KEY=$$(cat /run/inf512-master-key) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs backup'
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup.timer >/dev/null <<'UNIT'
 [Unit]
@@ -157,8 +163,6 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
-# Seal any plaintext dumps from before inf512 (each is verified before the plain copy is removed).
-sudo -u cumulusid env INF512_MASTER_KEY_FILE=/etc/cumulus-id/inf512-master.key /usr/local/bin/node "$INF512/cli.mjs" migrate cumulus-id-ru /var/lib/cumulus-id/backups dump || true
 sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
