@@ -70,8 +70,11 @@ open_backup | { pg_restore --list; cat >/dev/null; }                            
 open_backup | sudo -u cumulusid pg_restore -h /var/run/postgresql -d cumulus_id --clean
 ```
 
-`open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it. (The
-server gets that behaviour when `INF512_SRC_SHA` in `scripts/setup.sh` is moved past it.)
+`open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it.
+`INF512_SRC_SHA` in `scripts/setup.sh` pins the commit the server downloads the sealer from;
+`test/sealer-pin.test.mjs` fails if the sealer at that commit differs from the working tree, so
+move the pin (to a commit already on `main`) whenever `scripts/inf512-backup.mjs` or
+`third_party/inf512-v1` changes.
 
 ## Tests
 
