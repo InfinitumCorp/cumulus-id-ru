@@ -23,8 +23,14 @@ jobs:
   crypto:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
+    env:
+      # test/sealer-pin.test.mjs must fail, not skip, when the pinned commit is missing.
+      REQUIRE_SEALER_PIN: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history so the INF512_SRC_SHA pinned commit is present for the pin test.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
