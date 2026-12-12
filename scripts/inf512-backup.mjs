@@ -23,6 +23,7 @@
 //   verify FILE           print envelope header facts
 
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,11 +102,19 @@ export function openDump(master, env_, name) {
   return openXts(master, F.infoString(PRODUCT, PURPOSE, name), env_);
 }
 
-/** Writes atomically: tmp file next to the target, then rename over it. */
+/**
+ * Writes atomically and owner-only (0600): `open` writes plaintext dumps (every account), often
+ * into /tmp. The temp name is random and created exclusively, so a planted file or symlink is
+ * never followed; a failed write leaves no partial copy behind.
+ */
 function writeAtomic(target, buf) {
-  const tmp = `${target}.tmp`;
-  writeFileSync(tmp, buf);
-  renameSync(tmp, target);
+  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, buf, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, target);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 /** Seal every plaintext *.dump in dir next to itself (+ .inf5); returns sealed names. */

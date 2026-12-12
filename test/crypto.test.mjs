@@ -13,6 +13,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, statSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,5 +242,32 @@ test("prune keeps the newest KEEP sealed dumps by date prefix", () => {
       "cumulus_id-20261203.dump.inf5",
       "unrelated.txt",
     ]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- restored plaintext must not be exposed ----------
+
+test("open writes plaintext owner-only and never follows a planted temp symlink",
+  { skip: process.platform === "win32" && "POSIX permissions" }, () => {
+  const dir = freshDir();
+  try {
+    const data = utf8("PGDMP restored account data " + "x".repeat(64));
+    const sealed = join(dir, "cumulus_id-20261206.dump.inf5");
+    writeFileSync(sealed, sealDump(master, data, "cumulus_id-20261206"));
+    const out = join(dir, "restored.dump");
+    const victim = join(dir, "victim");
+    writeFileSync(victim, "untouched");
+    symlinkSync(victim, `${out}.tmp`);
+    writeFileSync(out, "stale");
+    chmodSync(out, 0o644);
+
+    execFileSync(process.execPath, [join(REPO, "scripts", "inf512-backup.mjs"), "open", sealed, out], {
+      env: { ...process.env, INF512_MASTER_KEY: Buffer.from(master).toString("hex") },
+    });
+
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+    assert.deepEqual(new Uint8Array(readFileSync(out)), data);
+    assert.equal(readFileSync(victim, "utf8"), "untouched");
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), ["restored.dump.tmp"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

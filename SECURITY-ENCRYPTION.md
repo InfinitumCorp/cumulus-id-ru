@@ -55,15 +55,23 @@ unencrypted copy, so the sealer targets exactly that.
 
 ## Restoring a backup
 
+Run as `cumulusid` (it owns the backups directory and the database). The dump is streamed into
+`pg_restore`, so no plaintext copy is written to disk, and the key travels on stdin, not on a
+command line.
+
 ```sh
 # on the server
-sudo apt-get install -y postgres-client   # if pg_restore missing
-INF512_MASTER_KEY=$(sudo cat /etc/cumulus-id/inf512-master-key) \
-  node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs \
-  open /var/lib/cumulus-id/backups/cumulus_id-20261206.dump.inf5 /tmp/restored.dump
-pg_restore -h /var/run/postgresql -d cumulus_id --clean /tmp/restored.dump   # review first
-rm /tmp/restored.dump
+F=/var/lib/cumulus-id/backups/cumulus_id-20261206.dump.inf5
+open_backup() {
+  sudo cat /etc/cumulus-id/inf512-master-key | sudo -u cumulusid sh -c \
+    'INF512_MASTER_KEY=$(cat) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs open "$1" -' sh "$F"
+}
+open_backup | { pg_restore --list; cat >/dev/null; }                             # review first
+open_backup | sudo -u cumulusid pg_restore -h /var/run/postgresql -d cumulus_id --clean
 ```
+
+`open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it. (The
+server gets that behaviour when `INF512_SRC_SHA` in `scripts/setup.sh` is moved past it.)
 
 ## Tests
 
