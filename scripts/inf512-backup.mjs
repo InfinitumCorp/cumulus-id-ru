@@ -23,7 +23,8 @@
 //   verify FILE           print envelope header facts
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as F from "../third_party/inf512-v1/dist/src/format.js";
@@ -101,11 +102,33 @@ export function openDump(master, env_, name) {
   return openXts(master, F.infoString(PRODUCT, PURPOSE, name), env_);
 }
 
-/** Writes atomically: tmp file next to the target, then rename over it. */
+/**
+ * Writes atomically and owner-only (0600): `open` writes plaintext dumps (every account), often
+ * into /tmp. The temp name is random and created exclusively, so a planted file or symlink is
+ * never followed; a failed write leaves no partial copy behind.
+ */
 function writeAtomic(target, buf) {
-  const tmp = `${target}.tmp`;
-  writeFileSync(tmp, buf);
-  renameSync(tmp, target);
+  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, buf, { mode: 0o600, flag: "wx" });
+    renameSync(tmp, target);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Envelope id for sealing legacy `<base>.dump`. Normally `<base>`; if `<base>.dump.inf5` already
+ * exists (e.g. today's freshly sealed backup shares the date stem), never clobber it: use
+ * `<base>-legacy`, then `<base>-legacy-2`, … The id is bound into the envelope's info string,
+ * and envelopeId() recovers it from the file name, so `open` keeps working.
+ */
+export function legacyTargetId(dir, base) {
+  const taken = (id) => existsSync(join(dir, `${id}.dump.inf5`));
+  if (!taken(base)) return base;
+  let id = `${base}-legacy`;
+  for (let n = 2; taken(id); n++) id = `${base}-legacy-${n}`;
+  return id;
 }
 
 /** Seal every plaintext *.dump in dir next to itself (+ .inf5); returns sealed names. */
@@ -120,7 +143,8 @@ export function migrateLegacy(dir, master) {
     try { buf = readFileSync(src); } catch { continue; } // vanished mid-run: skip
     if (isSealed(buf)) continue;                          // already INF5: leave it
     if (buf.length < F.XTS_MIN_LEN) continue;             // degenerate/truncated: not ours to guess
-    writeAtomic(`${src}.inf5`, sealDump(master, buf, f.slice(0, -".dump".length)));
+    const id = legacyTargetId(dir, f.slice(0, -".dump".length));
+    writeAtomic(join(dir, `${id}.dump.inf5`), sealDump(master, buf, id));
     rmSync(src);
     moved.push(f);
   }

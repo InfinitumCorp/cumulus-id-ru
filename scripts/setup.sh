@@ -137,9 +137,8 @@ EOF
 # Nightly dump of the Cumulus://ID database next to the other data (also on the daily disk snapshots).
 # The dump is sealed with inf512-v1 (AES-256-XTS + HMAC-SHA-512, 512-bit key material) before it is
 # written, so the snapshots carry ciphertext only. Pre-existing plaintext dumps from older runs are
-# sealed in place by the same job and their plaintext originals removed. Restoring:
-#   INF512_MASTER_KEY=$(sudo cat /etc/cumulus-id/inf512-master-key) \
-#     node /opt/cumulus-id/current/scripts/inf512-backup.mjs open <file.dump.inf5> restored.dump
+# sealed in place by the same job and their plaintext originals removed.
+# Restoring: see "Restoring a backup" in SECURITY-ENCRYPTION.md.
 sudo install -d -o cumulusid -g cumulusid -m 0700 /var/lib/cumulus-id/backups
 sudo tee /etc/systemd/system/cumulus-id-backup.service >/dev/null <<'UNIT'
 [Unit]

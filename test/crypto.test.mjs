@@ -13,6 +13,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, statSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +31,7 @@ import {
   isSealed,
   loadMaster,
   migrateLegacy,
+  legacyTargetId,
   openDump,
   prune,
   sealDump,
@@ -221,6 +224,32 @@ test("migration: plaintext dumps sealed in place, already-sealed ones untouched"
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("migration never overwrites an existing sealed dump with the same stem", () => {
+  const dir = freshDir();
+  try {
+    mkdirSync(dir, { recursive: true });
+    const today = "cumulus_id-20261212";
+    const fresh = sealDump(master, utf8("fresh nightly dump " + "y".repeat(64)), today);
+    writeFileSync(join(dir, `${today}.dump.inf5`), fresh);
+    writeFileSync(join(dir, `${today}.dump`), "PGDMP same-day legacy" + "z".repeat(64));
+
+    assert.equal(legacyTargetId(dir, today), `${today}-legacy`);
+    assert.deepEqual(migrateLegacy(dir, master), [`${today}.dump`]);
+
+    assert.deepEqual(new Uint8Array(readFileSync(join(dir, `${today}.dump.inf5`))), fresh, "fresh backup untouched");
+    const legacyFile = `${today}-legacy.dump.inf5`;
+    const back = openDump(master, new Uint8Array(readFileSync(join(dir, legacyFile))), envelopeId(legacyFile));
+    assert.equal(unutf8(back.subarray(0, 21)), "PGDMP same-day legacy");
+    assert.ok(!existsSync(join(dir, `${today}.dump`)), "plaintext original removed");
+
+    // a second same-day collision gets a numbered name, still nothing clobbered
+    writeFileSync(join(dir, `${today}.dump`), "PGDMP second legacy" + "w".repeat(64));
+    assert.deepEqual(migrateLegacy(dir, master), [`${today}.dump`]);
+    assert.ok(existsSync(join(dir, `${today}-legacy-2.dump.inf5`)));
+    assert.ok(existsSync(join(dir, legacyFile)));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("prune keeps the newest KEEP sealed dumps by date prefix", () => {
   const dir = freshDir();
   try {
@@ -240,5 +269,32 @@ test("prune keeps the newest KEEP sealed dumps by date prefix", () => {
       "cumulus_id-20261203.dump.inf5",
       "unrelated.txt",
     ]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- restored plaintext must not be exposed ----------
+
+test("open writes plaintext owner-only and never follows a planted temp symlink",
+  { skip: process.platform === "win32" && "POSIX permissions" }, () => {
+  const dir = freshDir();
+  try {
+    const data = utf8("PGDMP restored account data " + "x".repeat(64));
+    const sealed = join(dir, "cumulus_id-20261206.dump.inf5");
+    writeFileSync(sealed, sealDump(master, data, "cumulus_id-20261206"));
+    const out = join(dir, "restored.dump");
+    const victim = join(dir, "victim");
+    writeFileSync(victim, "untouched");
+    symlinkSync(victim, `${out}.tmp`);
+    writeFileSync(out, "stale");
+    chmodSync(out, 0o644);
+
+    execFileSync(process.execPath, [join(REPO, "scripts", "inf512-backup.mjs"), "open", sealed, out], {
+      env: { ...process.env, INF512_MASTER_KEY: Buffer.from(master).toString("hex") },
+    });
+
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+    assert.deepEqual(new Uint8Array(readFileSync(out)), data);
+    assert.equal(readFileSync(victim, "utf8"), "untouched");
+    assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), ["restored.dump.tmp"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
