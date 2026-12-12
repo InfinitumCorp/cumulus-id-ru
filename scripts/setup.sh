@@ -48,7 +48,7 @@ REL=/opt/cumulus-id/releases/$SHA
 if ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
   sudo rm -rf "$REL"; sudo mkdir -p "$REL"
   curl -fsSL "https://codeload.github.com/InfinitumCorp/infinitum-nexus/tar.gz/$SHA" | sudo tar -xz --strip-components=1 -C "$REL" --no-same-owner
-  (cd "$REL" && sudo env PATH=/usr/local/bin:$PATH COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
+  (cd "$REL" && sudo env "PATH=/usr/local/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     npx -y "pnpm@$PNPM_VERSION" install --filter "@infinitum/spectre..." --frozen-lockfile --reporter=silent)
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
 fi

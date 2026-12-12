@@ -17,9 +17,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: shellcheck
         run: |
-          shellcheck -S warning scripts/check.sh test/harness.sh
-          # setup.sh: two pre-existing SC2337 warnings tracked in inf512/baseline; until fixed, warn only.
-          shellcheck -S warning scripts/setup.sh || true
+          shellcheck --version
+          shellcheck -S warning scripts/check.sh test/harness.sh scripts/setup.sh
   crypto:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
