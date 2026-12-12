@@ -97,7 +97,7 @@ sudo chmod 600 /etc/cumulus-id/inf512-master-key
 
 # Backup sealer: this repo at a pinned commit (scripts/inf512-backup.mjs plus the
 # vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
-INF512_SRC_SHA=c86b569b24b44783587c9b031783c7fd1882fdc4
+INF512_SRC_SHA=a2616ac224ddd555ea89d202fc8017a51a967b14
 INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
 if ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
   sudo rm -rf "$INF512_REL"; sudo mkdir -p "$INF512_REL"
