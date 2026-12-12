@@ -31,6 +31,7 @@ import {
   isSealed,
   loadMaster,
   migrateLegacy,
+  legacyTargetId,
   openDump,
   prune,
   sealDump,
@@ -220,6 +221,32 @@ test("migration: plaintext dumps sealed in place, already-sealed ones untouched"
 
     // re-running migrates nothing new (idempotent)
     assert.deepEqual(migrateLegacy(dir, master), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("migration never overwrites an existing sealed dump with the same stem", () => {
+  const dir = freshDir();
+  try {
+    mkdirSync(dir, { recursive: true });
+    const today = "cumulus_id-20261212";
+    const fresh = sealDump(master, utf8("fresh nightly dump " + "y".repeat(64)), today);
+    writeFileSync(join(dir, `${today}.dump.inf5`), fresh);
+    writeFileSync(join(dir, `${today}.dump`), "PGDMP same-day legacy" + "z".repeat(64));
+
+    assert.equal(legacyTargetId(dir, today), `${today}-legacy`);
+    assert.deepEqual(migrateLegacy(dir, master), [`${today}.dump`]);
+
+    assert.deepEqual(new Uint8Array(readFileSync(join(dir, `${today}.dump.inf5`))), fresh, "fresh backup untouched");
+    const legacyFile = `${today}-legacy.dump.inf5`;
+    const back = openDump(master, new Uint8Array(readFileSync(join(dir, legacyFile))), envelopeId(legacyFile));
+    assert.equal(unutf8(back.subarray(0, 21)), "PGDMP same-day legacy");
+    assert.ok(!existsSync(join(dir, `${today}.dump`)), "plaintext original removed");
+
+    // a second same-day collision gets a numbered name, still nothing clobbered
+    writeFileSync(join(dir, `${today}.dump`), "PGDMP second legacy" + "w".repeat(64));
+    assert.deepEqual(migrateLegacy(dir, master), [`${today}.dump`]);
+    assert.ok(existsSync(join(dir, `${today}-legacy-2.dump.inf5`)));
+    assert.ok(existsSync(join(dir, legacyFile)));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
