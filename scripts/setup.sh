@@ -91,7 +91,7 @@ done
 # handling as the OIDC signing key). The service itself does not need it; only
 # the backup job does, via /run at dump time.
 if ! sudo test -f /etc/cumulus-id/inf512-master-key; then
-  sudo sh -c "node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > /etc/cumulus-id/inf512-master-key"
+  sudo sh -c "umask 077; node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > /etc/cumulus-id/inf512-master-key"
 fi
 sudo chmod 600 /etc/cumulus-id/inf512-master-key
 
@@ -148,8 +148,17 @@ After=postgresql.service
 [Service]
 Type=oneshot
 User=cumulusid
+Group=cumulusid
+UMask=0077
 ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/inf512-master-key /run/inf512-master-key'
 ExecStart=/bin/sh -c 'INF512_MASTER_KEY=$$(cat /run/inf512-master-key) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs backup'
+# The key copy is only needed while the job runs: remove it afterwards, also on failure.
+ExecStopPost=+/bin/rm -f /run/inf512-master-key
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cumulus-id/backups /run/postgresql
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup.timer >/dev/null <<'UNIT'
 [Unit]
