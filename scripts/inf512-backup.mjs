@@ -32,7 +32,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as F from "../third_party/inf512-v1/dist/src/format.js";
@@ -159,16 +159,29 @@ function writeAtomic(target, buf) {
 export class Inf512SelfCheckError extends Error {}
 
 /**
- * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the bytes
- * actually on disk have been read back, authenticated (HMAC + id binding) and compared with
+ * Flushes a file or directory to storage. Without this a rename or prune can survive a power cut
+ * while the new backup's bytes do not. Windows cannot open a directory, so that case is skipped.
+ */
+export function flushPath(path, { platform = process.platform } = {}) {
+  const isDir = lstatSync(path).isDirectory();
+  if (isDir && platform === "win32") return;
+  const fd = openSync(path, isDir ? "r" : "r+"); // Windows needs write access to flush a file
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/**
+ * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the written
+ * file has been flushed to storage, read back, authenticated (HMAC + id binding) and compared with
  * `plain`. Checked on the temp file before the rename, so a bad seal or a short/corrupt write
  * never replaces an existing file, and callers (prune, legacy plaintext removal) never act on a
- * backup that cannot be restored. `seal` is injectable for tests only.
+ * backup that cannot be restored. The directory is flushed after the rename, before this returns,
+ * so the new name is on storage too. `seal` and `flush` are injectable for tests only.
  */
-export function writeSealedVerified(target, master, plain, id, seal = sealDump) {
+export function writeSealedVerified(target, master, plain, id, seal = sealDump, flush = flushPath) {
   const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, seal(master, plain, id), { mode: 0o600, flag: "wx" });
+    flush(tmp);
     let back;
     try { back = openDump(master, readFileSync(tmp), id); }
     catch (e) {
@@ -179,6 +192,7 @@ export function writeSealedVerified(target, master, plain, id, seal = sealDump) 
     back.fill(0);
     if (!same) throw new Inf512SelfCheckError(`${target}: sealed file does not round-trip to the dump`);
     renameSync(tmp, target);
+    flush(dirname(target));
   } finally {
     rmSync(tmp, { force: true });
   }

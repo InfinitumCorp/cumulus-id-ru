@@ -28,6 +28,7 @@ import * as F from "../third_party/inf512-v1/dist/src/format.js";
 import {
   Inf512DirError,
   Inf512KeyError,
+  flushPath,
   checkBackupDir, checkFreshness, Inf512StaleError,
   envelopeId,
   isSealed,
@@ -401,6 +402,35 @@ test("writeSealedVerified: bad seal never lands, never replaces, leaves no temp 
 
     assert.deepEqual(readFileSync(target), good, "existing backup untouched");
     assert.deepEqual(readdirSync(dir), [`${id}.dump.inf5`], "no temp files left");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("writeSealedVerified: flushes the file before the rename and the directory after it", () => {
+  const dir = freshDir();
+  try {
+    mkdirSync(dir, { recursive: true });
+    const id = "cumulus_id-20261210";
+    const target = join(dir, `${id}.dump.inf5`);
+    const plain = Buffer.from("PGDMP " + "q".repeat(300));
+
+    const calls = [];
+    const record = (path) => { calls.push({ path, landed: existsSync(target) }); flushPath(path); };
+    writeSealedVerified(target, master, plain, id, sealDump, record);
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].path.startsWith(`${target}.`) && calls[0].path.endsWith(".tmp"), calls[0].path);
+    assert.equal(calls[0].landed, false, "file is flushed before it takes its name");
+    assert.deepEqual(calls[1], { path: dir, landed: true });
+
+    // A file that cannot be flushed never replaces the good one.
+    const good = readFileSync(target);
+    const fail = () => { throw new Error("EIO: fsync failed"); };
+    assert.throws(() => writeSealedVerified(target, master, plain, id, sealDump, fail), /EIO/);
+    assert.deepEqual(readFileSync(target), good);
+    assert.deepEqual(readdirSync(dir), [`${id}.dump.inf5`], "no temp files left");
+
+    // A directory that cannot be flushed fails the call, so the caller prunes and deletes nothing.
+    const failDir = (path) => { if (path === dir) throw new Error("EIO: dir fsync failed"); };
+    assert.throws(() => writeSealedVerified(target, master, plain, id, sealDump, failDir), /EIO/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
