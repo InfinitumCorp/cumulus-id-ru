@@ -108,6 +108,9 @@ fi
 sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
 log "inf512 backup sealer $INF512_SRC_SHA"
 
+# All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
+# No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
+# copy and remove the keys as root, are not restricted by these settings.
 # The key is one line of JSON. At each start root copies it to /run (readable only by the service user)
 # and the service reads it into its own environment, so it never sits in a unit file or the env file.
 sudo tee /etc/systemd/system/cumulus-id.service >/dev/null <<EOF
@@ -130,6 +133,25 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/cumulus-id /run/postgresql
 PrivateTmp=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
@@ -159,6 +181,24 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/cumulus-id/backups /run/postgresql
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup.timer >/dev/null <<'UNIT'
 [Unit]
@@ -189,6 +229,24 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateNetwork=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup-check.timer >/dev/null <<'UNIT'
 [Unit]
