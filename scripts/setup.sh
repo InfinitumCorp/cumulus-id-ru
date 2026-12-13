@@ -264,9 +264,18 @@ sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
 sudo systemctl restart cumulus-id
-for _ in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null && break; sleep 1; done
-log "local /: $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")"
-log "local discovery: $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/.well-known/openid-configuration")"
+# A deploy whose service does not answer must fail here, not just print the status and carry on.
+http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$PORT$1" || true; }
+for _ in $(seq 1 60); do [ "$(http_code /)" = 200 ] && break; sleep 1; done
+root_code=$(http_code /)
+discovery_code=$(http_code /.well-known/openid-configuration)
+log "local /: $root_code"
+log "local discovery: $discovery_code"
+if [ "$root_code" != 200 ] || [ "$discovery_code" != 200 ]; then
+  echo "[cumulus-id] FAILED: cumulus-id does not answer after restart (want 200 and 200). Last journal lines:" >&2
+  sudo journalctl -u cumulus-id -n 30 --no-pager -o cat >&2 || true
+  exit 1
+fi
 log "storage: $(sudo journalctl -u cumulus-id -n 50 --no-pager -o cat | grep -o 'Cumulus://ID: [^)]*' | tail -1)"
 log "accounts in Postgres: $(sudo -u postgres psql -qtAc 'SELECT count(*) FROM cid_accounts' cumulus_id 2>/dev/null || echo '?')"
 
