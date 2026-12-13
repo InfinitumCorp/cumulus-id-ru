@@ -39,6 +39,13 @@ case "$1" in
 esac
 `,
   sleep: "#!/bin/sh\n",
+  // Records what was flushed; fails on the file whose name ends in $STUB_SYNC_FAIL.
+  sync: `#!/bin/sh
+for path; do
+  echo "$path" >> "$STUB_DIR/sync.log"
+  if [ -n "$STUB_SYNC_FAIL" ]; then case "$path" in *"$STUB_SYNC_FAIL") exit 1 ;; esac; fi
+done
+`,
 };
 
 // The two parts of setup.sh under test: backup and switching `current`, then restart and health check.
@@ -46,7 +53,7 @@ const SWITCH = SETUP.match(/^PREV=[\s\S]*?(?=^# A deploy whose service)/m)?.[0];
 const HEALTH = SETUP.match(/^http_code\(\) [\s\S]*?(?=^log "storage:)/m)?.[0];
 
 // next/prev are the "<root> <discovery>" codes of the new and the previously current release.
-function run(next, { prev, same = false, restart = 0, backup = 0, sealed = "sealed", kept } = {}) {
+function run(next, { prev, same = false, restart = 0, backup = 0, sealed = "sealed", kept, syncFail = "" } = {}) {
   assert.ok(SWITCH && HEALTH, "switch or health block not found in setup.sh");
   const dir = mkdtempSync(join(tmpdir(), "cid-health-"));
   try {
@@ -76,11 +83,15 @@ function run(next, { prev, same = false, restart = 0, backup = 0, sealed = "seal
       .replaceAll("/var/lib/cumulus-id/backups", backups);
     const r = spawnSync("bash", ["-c", script], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, STUB_DIR: dir, STUB_RESTART: String(restart), STUB_BACKUP: String(backup), STUB_SEALED: sealed },
+      env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}`, STUB_DIR: dir, STUB_RESTART: String(restart), STUB_BACKUP: String(backup), STUB_SEALED: sealed, STUB_SYNC_FAIL: syncFail },
     });
     const log = join(dir, "systemctl.log");
     const copy = join(predeploy, "cumulus_id-20261213.dump.inf5");
+    const syncLog = join(dir, "sync.log");
     return {
+      synced: existsSync(syncLog)
+        ? readFileSync(syncLog, "utf8").trim().split("\n").map((path) => path.replace(dir, ""))
+        : [],
       copy: existsSync(copy) ? readFileSync(copy, "utf8").trim() : null,
       copyMode: existsSync(copy) ? statSync(copy).mode & 0o777 : null,
       code: r.status,
@@ -165,5 +176,28 @@ test("setup.sh does not switch releases without a backup from before the deploy"
     assert.deepEqual(r.systemctl, ["start"]);
     assert.match(r.err, /FAILED: no backup of the database before the deploy/);
     assert.equal(r.copy, null);
+  }
+});
+
+const COPY = "/backups/predeploy-new/cumulus_id-20261213.dump.inf5";
+
+test("setup.sh flushes the pre-deploy copy and its directories to disk before switching", { skip }, () => {
+  const fresh = run("200 200", { prev: "200 200" });
+  assert.equal(fresh.code, 0, fresh.out + fresh.err);
+  assert.deepEqual(fresh.synced, [`${COPY}.tmp`, COPY, "/backups/predeploy-new", "/backups"]);
+  // A copy left by an earlier run may never have reached the disk, so it is flushed again.
+  const retry = run("200 200", { prev: "200 200", kept: "first" });
+  assert.deepEqual(retry.synced, [COPY, "/backups/predeploy-new", "/backups"]);
+});
+
+test("setup.sh does not switch releases when the pre-deploy copy cannot be flushed", { skip }, () => {
+  for (const syncFail of [".tmp", ".inf5", "/predeploy-new", "/backups"]) {
+    const r = run("200 200", { prev: "200 200", syncFail });
+    assert.equal(r.code, 1, `${syncFail}: ${r.out}${r.err}`);
+    assert.equal(r.current, "old");
+    assert.deepEqual(r.systemctl, ["start"]);
+    assert.match(r.err, /FAILED: no backup of the database before the deploy/);
+    // Unflushed contents never get the final name, which a retry would keep.
+    if (syncFail === ".tmp") assert.equal(r.copy, null);
   }
 });

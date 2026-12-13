@@ -13,6 +13,7 @@ PNPM_VERSION=10.28.0
 PORT=3000
 log() { echo "[cumulus-id] $*"; }
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nginx certbot xz-utils postgresql >/dev/null
@@ -297,7 +298,9 @@ if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then
       [ -n "$newest" ]
       copy=$1/${newest##*/}
       mkdir -p "$1"
-      [ -s "$copy" ] || { cp "$newest" "$copy.tmp"; mv "$copy.tmp" "$copy"; }
+      [ -s "$copy" ] || { cp "$newest" "$copy.tmp"; sync "$copy.tmp"; mv "$copy.tmp" "$copy"; }
+      # Flushed to disk before the switch: the file, its directory and the entry for that directory.
+      sync "$copy" "$1" "${1%/*}"
     ' sh "$PREDEPLOY"; } || {
     echo "[cumulus-id] FAILED: no backup of the database before the deploy, so $SHA was not switched in. See: journalctl -u cumulus-id-backup" >&2
     exit 1
