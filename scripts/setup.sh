@@ -52,6 +52,8 @@ if ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
     npx -y "pnpm@$PNPM_VERSION" install --filter "@infinitum/spectre..." --frozen-lockfile --reporter=silent)
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
 fi
+# Remember what was current: the health check after the restart rolls back to it.
+PREV=$(sudo readlink /opt/cumulus-id/current || true)
 sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
@@ -263,17 +265,37 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
-sudo systemctl restart cumulus-id
 # A deploy whose service does not answer must fail here, not just print the status and carry on.
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$PORT$1" || true; }
-for _ in $(seq 1 60); do [ "$(http_code /)" = 200 ] && break; sleep 1; done
-root_code=$(http_code /)
-discovery_code=$(http_code /.well-known/openid-configuration)
-log "local /: $root_code"
-log "local discovery: $discovery_code"
-if [ "$root_code" != 200 ] || [ "$discovery_code" != 200 ]; then
+healthy() {
+  local root_code discovery_code
+  for _ in $(seq 1 60); do [ "$(http_code /)" = 200 ] && break; sleep 1; done
+  root_code=$(http_code /)
+  discovery_code=$(http_code /.well-known/openid-configuration)
+  log "local /: $root_code"
+  log "local discovery: $discovery_code"
+  [ "$root_code" = 200 ] && [ "$discovery_code" = 200 ]
+}
+# A restart that fails outright is judged by the health check too, so it also rolls back.
+sudo systemctl restart cumulus-id || true
+if ! healthy; then
   echo "[cumulus-id] FAILED: cumulus-id does not answer after restart (want 200 and 200). Last journal lines:" >&2
   sudo journalctl -u cumulus-id -n 30 --no-pager -o cat >&2 || true
+  # Only the code goes back: the unit files, the env file and the database stay as they are now.
+  if [ -n "$PREV" ] && [ "$PREV" != "$REL" ] && sudo test -f "$PREV/apps/spectre/src/server/main.ts"; then
+    echo "[cumulus-id] rolling back to $PREV" >&2
+    sudo ln -sfn "$PREV" /opt/cumulus-id/current
+    # A crash loop can hit systemd's start limit, which would refuse this restart.
+    sudo systemctl reset-failed cumulus-id || true
+    sudo systemctl restart cumulus-id || true
+    if healthy; then
+      echo "[cumulus-id] rolled back: the previous release answers. The deploy of $SHA still failed." >&2
+    else
+      echo "[cumulus-id] the previous release does not answer either: the service is down." >&2
+    fi
+  else
+    echo "[cumulus-id] no other earlier release to roll back to" >&2
+  fi
   exit 1
 fi
 log "storage: $(sudo journalctl -u cumulus-id -n 50 --no-pager -o cat | grep -o 'Cumulus://ID: [^)]*' | tail -1)"
