@@ -16,12 +16,21 @@ at-rest exposure is concentrated in one artifact, and that is what is encrypted:
 |---|---|---|
 | Nightly `pg_dump -Fc` archives | `/var/lib/cumulus-id/backups/cumulus_id-YYYYMMDD.dump.inf5` | **Sealed**: inf512-v1 XTS+HMAC envelope (alg 2), written by `scripts/inf512-backup.mjs` from the `cumulus-id-backup.service` unit. Retention unchanged (7 newest). |
 | Pre-existing plaintext dumps (older servers wrote `.dump`) | same directory | **Migrated on first run**: sealed next to themselves as `.dump.inf5`, plaintext original removed. Idempotent — already-sealed files are left alone. |
-| Daily Yandex disk snapshots of `/var/lib/cumulus-id` | off-server | Carry only sealed envelopes; no plaintext database backups leave the box unencrypted any more. |
+| Daily Yandex disk snapshots of `/var/lib/cumulus-id` | off-server | Carry only sealed **backups**; no plaintext *database backups* leave the box unencrypted any more. Note the limit below: `cid.json` in that directory is still plaintext. |
 
 The accounts/passkeys/sessions tables inside Postgres itself are **not** column-encrypted by this
 repo. They live on the same host, on a socket-restricted local Postgres listening only on
 localhost, behind 0700 data-dir permissions — the dump that leaves the box in snapshots was the
 unencrypted copy, so the sealer targets exactly that.
+
+Also note: `cid.json`, the plaintext rollback copy of all accounts/passkeys/sessions that the
+first start imports into Postgres (`CUMULUS_STORE=document` reads it back), deliberately stays
+in `/var/lib/cumulus-id` unsealed — it is live working data of the running app (the app writes
+it, the store check re-reads it every start), not a backup artifact this repo's job produces,
+so sealing it would require changes inside the pinned nexus app code. Snapshots therefore do
+carry one plaintext copy of the account data. Practical mitigation: it sits next to the sealed
+dumps under the same 0700 data dir, and the nightly sealed dumps are the retention copies.
+Sealing or removing it is future work against the upstream app, tracked as an explicit gap.
 
 ## Master key
 
@@ -93,6 +102,10 @@ wrong key → missing key → legacy migration → prune.
 - **Inside the running Postgres**: tables are not column-encrypted; anyone with local root or
   postgres access reads them directly. Encryption at rest for the live cluster is a disk/volume
   concern (Yandex disk), not addressed here.
+- **`cid.json`** (plaintext rollback copy of all accounts/passkeys/sessions in
+  `/var/lib/cumulus-id`, so it also rides the daily disk snapshots): left unsealed — see the
+  note in "What is covered, and where". Sealing it means changing the pinned nexus app's
+  store layer (infinitum-nexus), which is its own repo's work.
 - **The OIDC signing key** (`/etc/cumulus-id/oidc-signing-key.jwk`): already secret-managed
   (root-only, generated on-server, copied to `/run` per start). Sealing it adds a second key
   dependency without reducing exposure; left as is.
