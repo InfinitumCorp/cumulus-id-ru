@@ -37,6 +37,8 @@ import {
   sealDump,
   stem,
   verifyEnvelope,
+  writeSealedVerified,
+  Inf512SelfCheckError,
 } from "../scripts/inf512-backup.mjs";
 
 const hex = (s) => new Uint8Array(Buffer.from(s, "hex"));
@@ -364,5 +366,77 @@ test("verify CLI: exit 2 on a tampered envelope with a key, writes nothing", () 
 
     r = spawnSync(process.execPath, [cli, "verify", join(dir, "missing.inf5")], { encoding: "utf8" });
     assert.equal(r.status, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- a fresh backup is read back before anything old is pruned ----------
+
+test("writeSealedVerified: bad seal never lands, never replaces, leaves no temp file", () => {
+  const dir = freshDir();
+  try {
+    mkdirSync(dir, { recursive: true });
+    const id = "cumulus_id-20261210";
+    const target = join(dir, `${id}.dump.inf5`);
+    const plain = Buffer.from("PGDMP " + "q".repeat(300));
+
+    writeSealedVerified(target, master, plain, id);
+    const good = readFileSync(target);
+    assert.deepEqual(new Uint8Array(openDump(master, good, id)), new Uint8Array(plain));
+    if (process.platform !== "win32") assert.equal(statSync(target).mode & 0o777, 0o600);
+
+    // corrupt bytes on the way to disk (flipped ciphertext byte)
+    const flip = (m, p, i) => { const e = Buffer.from(sealDump(m, p, i)); e[e.length - 70] ^= 1; return e; };
+    assert.throws(() => writeSealedVerified(target, master, plain, id, flip), Inf512SelfCheckError);
+    // truncated write
+    const short = (m, p, i) => sealDump(m, p, i).subarray(0, 100);
+    assert.throws(() => writeSealedVerified(target, master, plain, id, short), Inf512SelfCheckError);
+    // sealed under the wrong id (would never open under this file name)
+    const wrongId = (m, p) => sealDump(m, p, "cumulus_id-19700101");
+    assert.throws(() => writeSealedVerified(target, master, plain, id, wrongId), Inf512SelfCheckError);
+    // authentic envelope but not of this dump
+    const other = (m, _p, i) => sealDump(m, Buffer.from("PGDMP something else entirely " + "r".repeat(64)), i);
+    assert.throws(() => writeSealedVerified(target, master, plain, id, other), /does not round-trip/);
+
+    assert.deepEqual(readFileSync(target), good, "existing backup untouched");
+    assert.deepEqual(readdirSync(dir), [`${id}.dump.inf5`], "no temp files left");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("backup CLI: seals + prunes on success; on a failed write exits 2 and prunes nothing",
+  { skip: process.platform === "win32" && "sh pg_dump stub" }, () => {
+  const dir = freshDir();
+  try {
+    const bdir = join(dir, "backups");
+    mkdirSync(bdir, { recursive: true });
+    const stub = join(dir, "pg_dump");
+    writeFileSync(stub, "#!/bin/sh\nprintf 'PGDMP fake custom-format archive payload for the backup CLI test'\n", { mode: 0o755 });
+    const old = ["20261101", "20261102", "20261103", "20261104", "20261105", "20261106", "20261107", "20261108"]
+      .map((d) => `cumulus_id-${d}.dump.inf5`);
+    for (const f of old) writeFileSync(join(bdir, f), sealDump(master, utf8("PGDMP old " + "o".repeat(64)), envelopeId(f)));
+    const cli = join(REPO, "scripts", "inf512-backup.mjs");
+    const run = () => spawnSync(process.execPath, [cli, "backup"], {
+      env: { ...process.env, CID_PG_DUMP: stub, CID_BACKUP_DIR: bdir,
+        INF512_MASTER_KEY: Buffer.from(master).toString("hex") },
+      encoding: "utf8",
+    });
+    const today = `${stem()}.dump.inf5`;
+
+    // Failure: today's target path is occupied by a directory, so the rename fails.
+    mkdirSync(join(bdir, today));
+    let r = run();
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /nothing pruned/);
+    assert.deepEqual(readdirSync(bdir).filter((f) => f !== today).sort(), old, "no old backup pruned, no temp left");
+    rmSync(join(bdir, today), { recursive: true });
+
+    // Success: fresh backup restores, the oldest two rotate out (KEEP=7).
+    r = run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /read-back verified/);
+    const left = readdirSync(bdir).sort();
+    assert.equal(left.length, 7);
+    assert.ok(!left.includes(old[0]) && !left.includes(old[1]));
+    assert.equal(left.at(-1), today);
+    assert.match(unutf8(openDump(master, readFileSync(join(bdir, today)), envelopeId(today))), /^PGDMP fake/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

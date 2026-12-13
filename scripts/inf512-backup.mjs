@@ -18,7 +18,8 @@
 // that leaves the box. The service itself does not need this key to run.
 //
 // Commands:
-//   backup                dump + seal + migrate legacy plaintext dumps + prune
+//   backup                dump + seal (read-back verified) + migrate legacy plaintext
+//                         dumps + prune; nothing is pruned or deleted if a seal fails
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
 //   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
 //                         also authenticates the whole envelope (MAC + info binding),
@@ -119,6 +120,35 @@ function writeAtomic(target, buf) {
   }
 }
 
+/** Thrown when a freshly sealed file does not read back to the exact plaintext it was made from. */
+export class Inf512SelfCheckError extends Error {}
+
+/**
+ * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the bytes
+ * actually on disk have been read back, authenticated (HMAC + id binding) and compared with
+ * `plain`. Checked on the temp file before the rename, so a bad seal or a short/corrupt write
+ * never replaces an existing file, and callers (prune, legacy plaintext removal) never act on a
+ * backup that cannot be restored. `seal` is injectable for tests only.
+ */
+export function writeSealedVerified(target, master, plain, id, seal = sealDump) {
+  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, seal(master, plain, id), { mode: 0o600, flag: "wx" });
+    let back;
+    try { back = openDump(master, readFileSync(tmp), id); }
+    catch (e) {
+      throw new Inf512SelfCheckError(`${target}: sealed file failed read-back (${e instanceof Error ? e.message : e})`);
+    }
+    const same = Buffer.from(back.buffer, back.byteOffset, back.length).equals(
+      Buffer.from(plain.buffer, plain.byteOffset, plain.length));
+    back.fill(0);
+    if (!same) throw new Inf512SelfCheckError(`${target}: sealed file does not round-trip to the dump`);
+    renameSync(tmp, target);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
 /**
  * Envelope id for sealing legacy `<base>.dump`. Normally `<base>`; if `<base>.dump.inf5` already
  * exists (e.g. today's freshly sealed backup shares the date stem), never clobber it: use
@@ -146,7 +176,8 @@ export function migrateLegacy(dir, master) {
     if (isSealed(buf)) continue;                          // already INF5: leave it
     if (buf.length < F.XTS_MIN_LEN) continue;             // degenerate/truncated: not ours to guess
     const id = legacyTargetId(dir, f.slice(0, -".dump".length));
-    writeAtomic(join(dir, `${id}.dump.inf5`), sealDump(master, buf, id));
+    // Self-checked: the plaintext original is only removed once its sealed copy restores.
+    writeSealedVerified(join(dir, `${id}.dump.inf5`), master, buf, id);
     rmSync(src);
     moved.push(f);
   }
@@ -171,9 +202,15 @@ function cmdBackup() {
   log("dumping cumulus_id …");
   const dump = pgDump();
   if (dump.length < F.XTS_MIN_LEN) die("pg_dump produced a suspiciously small stream");
-  writeAtomic(join(dir, `${name}.dump.inf5`), sealDump(master, dump, name));
-  log(`sealed ${name}.dump.inf5 (${dump.length} bytes plaintext, inf512-v1 XTS+HMAC)`);
-  for (const f of migrateLegacy(dir, master)) log(`sealed legacy plaintext dump ${f}`);
+  // Read back + authenticated + compared before anything is pruned: a bad seal or write must
+  // never rotate a good older backup out. Any failure exits 2 with the old backups intact.
+  try {
+    writeSealedVerified(join(dir, `${name}.dump.inf5`), master, dump, name);
+    log(`sealed ${name}.dump.inf5 (${dump.length} bytes plaintext, inf512-v1 XTS+HMAC, read-back verified)`);
+    for (const f of migrateLegacy(dir, master)) log(`sealed legacy plaintext dump ${f}`);
+  } catch (e) {
+    die(`${e instanceof Error ? e.message : e}; nothing pruned`);
+  }
   prune(dir);
 }
 
