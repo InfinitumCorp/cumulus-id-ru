@@ -45,12 +45,16 @@ log "postgres $(sudo -u postgres psql -qtAc 'SHOW server_version')"
 
 # Code: InfinitumCorp/infinitum-nexus at a pinned commit, only what apps/spectre needs
 REL=/opt/cumulus-id/releases/$SHA
-if ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
+# $REL.partial stays until the download and install have both finished, so a run that died halfway
+# is redone instead of being taken for a complete release because main.ts is already there.
+if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
+  sudo touch "$REL.partial"
   sudo rm -rf "$REL"; sudo mkdir -p "$REL"
   curl -fsSL "https://codeload.github.com/InfinitumCorp/infinitum-nexus/tar.gz/$SHA" | sudo tar -xz --strip-components=1 -C "$REL" --no-same-owner
   (cd "$REL" && sudo env "PATH=/usr/local/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     npx -y "pnpm@$PNPM_VERSION" install --filter "@infinitum/spectre..." --frozen-lockfile --reporter=silent)
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
+  sudo rm -f "$REL.partial"
 fi
 # Remember what was current: the health check after the restart rolls back to it.
 PREV=$(sudo readlink /opt/cumulus-id/current || true)
@@ -101,11 +105,15 @@ sudo chmod 600 /etc/cumulus-id/inf512-master-key
 # vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
 INF512_SRC_SHA=781b94375b5c09d6e1273ed02f3dc3cf0b3db120
 INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
-if ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+if sudo test -f "$INF512_REL.partial" || ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+  sudo mkdir -p /opt/cumulus-id/inf512
+  sudo touch "$INF512_REL.partial"
   sudo rm -rf "$INF512_REL"; sudo mkdir -p "$INF512_REL"
   curl -fsSL "https://codeload.github.com/InfinitumCorp/cumulus-id-ru/tar.gz/$INF512_SRC_SHA" \
-    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner scripts third_party
+    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner \
+      --wildcards --no-wildcards-match-slash '*/scripts' '*/third_party'
   sudo chown -R root:root "$INF512_REL"; sudo chmod -R a+rX "$INF512_REL"
+  sudo rm -f "$INF512_REL.partial"
 fi
 sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
 log "inf512 backup sealer $INF512_SRC_SHA"
