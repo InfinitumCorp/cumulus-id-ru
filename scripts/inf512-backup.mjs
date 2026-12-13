@@ -20,7 +20,9 @@
 // Commands:
 //   backup                dump + seal + migrate legacy plaintext dumps + prune
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
-//   verify FILE           print envelope header facts
+//   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
+//                         also authenticates the whole envelope (MAC + info binding),
+//                         exit 2 on tamper/wrong key, and never writes plaintext
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -194,12 +196,38 @@ function cmdOpen(file, out) {
   else writeAtomic(out, pt);
 }
 
+/**
+ * Checks a sealed backup without writing plaintext anywhere. Header-only parsing cannot see a
+ * flipped ciphertext byte or a truncated body, so when a key is supplied the envelope is fully
+ * opened in memory (HMAC over header+ct, id bound via the file name) and the result discarded.
+ * Returns { header, authenticated }; throws on any failure. Exported for tests.
+ */
+export function verifyEnvelope(file, env = process.env) {
+  const target = resolve(file);
+  const env_ = readFileSync(target);
+  F.parseHeader(env_);
+  const header = `inf512-v1 envelope, alg=${env_[5]} (${env_[5] === F.ALG_XTS ? "xts+hmac" : "gcm"}), kdf=${env_[6]}, ${env_.length} bytes`;
+  const raw = env.INF512_MASTER_KEY;
+  if (!raw || raw.trim() === "") return { header, authenticated: false };
+  const master = loadMaster(env); // a set-but-invalid key is an operator error: fail loudly
+  if (env_[5] !== F.ALG_XTS) throw new Error("not an XTS+HMAC backup envelope");
+  const pt = openDump(master, env_, envelopeId(target));
+  pt.fill(0);
+  return { header, authenticated: true };
+}
+
 function cmdVerify(file) {
-  let env_;
-  try { env_ = readFileSync(resolve(file)); } catch (e) { die(`cannot read ${e.message}`); }
-  try { F.parseHeader(env_); } catch (e) { die(`bad envelope header: ${e.message}`); }
+  if (!file) die("verify needs a FILE");
+  const target = resolve(file);
+  if (!existsSync(target)) die(`cannot read ${target}`);
+  let r;
+  try { r = verifyEnvelope(target); }
+  catch (e) {
+    if (e instanceof Inf512KeyError) throw e;
+    die(`${target}: verify failed (${e instanceof Error ? e.message : e}). Wrong key, wrong name, or damaged file.`);
+  }
   console.log(
-    `${resolve(file)}: inf512-v1 envelope, alg=${env_[5]} (${env_[5] === F.ALG_XTS ? "xts+hmac" : "gcm"}), kdf=${env_[6]}, ${env_.length} bytes`,
+    `${target}: ${r.header}, ${r.authenticated ? "MAC ok (authenticated)" : "header only (MAC not checked: INF512_MASTER_KEY not set)"}`,
   );
 }
 

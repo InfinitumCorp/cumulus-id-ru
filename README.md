@@ -15,7 +15,7 @@ Not to be confused with `ru.id.cumuluscloud.app`, which is a mirror that forward
 
 - `scripts/setup.sh`: run on the server (`ssh cumulus-id-russia 'bash -s' < scripts/setup.sh`). Safe to re-run; bump `SHA` to upgrade. Also provisions the inf512-v1 master key (`/etc/cumulus-id/inf512-master-key`, root-only, generated on the server, never committed) and the sealed-backup job.
 - `scripts/check.sh`: checks the live site (home, OIDC discovery, issuer, HTTPS redirect, cookie scope).
-- `scripts/inf512-backup.mjs`: seal/open/verify the encrypted database backups (`backup | open FILE [-|OUT] | verify FILE`). Needs `INF512_MASTER_KEY`; without it the nightly job fails loudly rather than writing plaintext.
+- `scripts/inf512-backup.mjs`: seal/open/verify the encrypted database backups (`backup | open FILE [-|OUT] | verify FILE`). Needs `INF512_MASTER_KEY`; without it the nightly job fails loudly rather than writing plaintext. `verify FILE` with the key set checks the MAC end to end (exit 2 on tamper, wrong key or a renamed file; no plaintext written); without the key it only parses the header and says so.
 - `test/crypto.test.mjs` + `test/harness.sh`: `node --test test/` and `bash test/harness.sh`.
 
 ## Status

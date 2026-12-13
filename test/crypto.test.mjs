@@ -13,7 +13,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, statSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +36,7 @@ import {
   prune,
   sealDump,
   stem,
+  verifyEnvelope,
 } from "../scripts/inf512-backup.mjs";
 
 const hex = (s) => new Uint8Array(Buffer.from(s, "hex"));
@@ -296,5 +297,72 @@ test("open writes plaintext owner-only and never follows a planted temp symlink"
     assert.deepEqual(new Uint8Array(readFileSync(out)), data);
     assert.equal(readFileSync(victim, "utf8"), "untouched");
     assert.deepEqual(readdirSync(dir).filter((f) => f.endsWith(".tmp")), ["restored.dump.tmp"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- verify must authenticate, not just parse the header ----------
+
+test("verifyEnvelope: header-only without a key, full MAC check with one", () => {
+  const dir = freshDir();
+  try {
+    const id = "cumulus_id-20261207";
+    const file = join(dir, `${id}.dump.inf5`);
+    const env_ = sealDump(master, utf8("PGDMP " + "y".repeat(200)), id);
+    writeFileSync(file, env_);
+    const key = { INF512_MASTER_KEY: Buffer.from(master).toString("hex") };
+
+    assert.deepEqual(verifyEnvelope(file, {}).authenticated, false);
+    assert.equal(verifyEnvelope(file, key).authenticated, true);
+    assert.match(verifyEnvelope(file, key).header, /xts\+hmac/);
+
+    // A flipped ciphertext byte keeps the header valid: header-only passes, keyed verify must not.
+    const t = Buffer.from(env_);
+    t[t.length - 70] ^= 1;
+    writeFileSync(file, t);
+    assert.equal(verifyEnvelope(file, {}).authenticated, false);
+    assert.throws(() => verifyEnvelope(file, key), F.Inf5Error);
+
+    // Renamed to another date: the id bound in the info string no longer matches.
+    writeFileSync(file, env_);
+    const renamed = join(dir, "cumulus_id-20261208.dump.inf5");
+    writeFileSync(renamed, env_);
+    assert.throws(() => verifyEnvelope(renamed, key), F.Inf5Error);
+
+    // Wrong key fails; a set-but-garbage key fails loudly as a key error.
+    const other = { INF512_MASTER_KEY: Buffer.from(N.randomMaster()).toString("hex") };
+    assert.throws(() => verifyEnvelope(file, other), F.Inf5Error);
+    assert.throws(() => verifyEnvelope(file, { INF512_MASTER_KEY: "nope" }), Inf512KeyError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("verify CLI: exit 2 on a tampered envelope with a key, writes nothing", () => {
+  const dir = freshDir();
+  try {
+    const id = "cumulus_id-20261209";
+    const file = join(dir, `${id}.dump.inf5`);
+    const env_ = Buffer.from(sealDump(master, utf8("PGDMP " + "z".repeat(300)), id));
+    writeFileSync(file, env_);
+    const cli = join(REPO, "scripts", "inf512-backup.mjs");
+    const run = (extra) => spawnSync(process.execPath, [cli, "verify", file], {
+      env: { ...process.env, INF512_MASTER_KEY: "", ...extra }, encoding: "utf8",
+    });
+    const key = { INF512_MASTER_KEY: Buffer.from(master).toString("hex") };
+
+    let r = run(key);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /MAC ok \(authenticated\)/);
+    r = run({});
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /header only/);
+
+    env_[env_.length - 70] ^= 1;
+    writeFileSync(file, env_);
+    r = run(key);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /verify failed/);
+    assert.deepEqual(readdirSync(dir), [`${id}.dump.inf5`]);
+
+    r = spawnSync(process.execPath, [cli, "verify", join(dir, "missing.inf5")], { encoding: "utf8" });
+    assert.equal(r.status, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

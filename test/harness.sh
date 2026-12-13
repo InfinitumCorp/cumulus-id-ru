@@ -49,6 +49,7 @@ cmp -s "$TMP/original.bin" "$TMP/restored.dump" || fail "restored bytes differ f
 VERIFY_OUT=
 VERIFY_OUT=$(node scripts/inf512-backup.mjs verify "$SEALED")
 case "$VERIFY_OUT" in *xts+hmac*) : ;; *) fail "verify does not report xts+hmac";; esac
+case "$VERIFY_OUT" in *"MAC ok"*) : ;; *) fail "verify with key did not authenticate the envelope";; esac
 echo "ok   byte-identical restore + verify"
 
 echo "== tamper: one flipped ciphertext byte must break the MAC =="
@@ -64,7 +65,10 @@ if node scripts/inf512-backup.mjs open "$SEALED.tampered" "$TMP/tampered.out" >/
 fi
 # A plain `[ ] && echo` is exempt from set -e, so a leak would pass silently; fail explicitly.
 [ ! -s "$TMP/tampered.out" ] || fail "tampered open wrote plaintext to $TMP/tampered.out"
-echo "ok   tamper detected, no plaintext written"
+if node scripts/inf512-backup.mjs verify "$SEALED.tampered" >/dev/null 2>&1; then
+  fail "verify accepted a tampered envelope"
+fi
+echo "ok   tamper detected (open + verify), no plaintext written"
 
 echo "== wrong key must fail =="
 export INF512_MASTER_KEY
