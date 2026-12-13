@@ -19,7 +19,10 @@
 //
 // Commands:
 //   backup                dump + seal (read-back verified) + migrate legacy plaintext
-//                         dumps + prune; nothing is pruned or deleted if a seal fails
+//                         dumps + prune; nothing is pruned or deleted if a seal fails.
+//                         Refuses (exit 2, before pg_dump runs) a backups dir that is a
+//                         symlink, not a directory, group/world-accessible or not owned
+//                         by the running user (setup.sh creates it 0700 cumulusid)
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
 //   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
 //                         also authenticates the whole envelope (MAC + info binding),
@@ -27,7 +30,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as F from "../third_party/inf512-v1/dist/src/format.js";
@@ -71,6 +74,35 @@ export function loadMaster(env = process.env) {
 }
 
 function dumpDir() { return process.env.CID_BACKUP_DIR ?? "/var/lib/cumulus-id/backups"; }
+
+/** The backups dir is unsafe to write into or prune (see checkBackupDir). */
+export class Inf512DirError extends Error {}
+
+/**
+ * Refuses a backups dir the job must not trust. The directory is pruned (rmSync) and holds the
+ * only copies of the database, so a symlinked dir could redirect deletions elsewhere, and a
+ * group/world-accessible or foreign-owned dir lets another account swap, plant or read files.
+ * setup.sh creates it `install -d -o cumulusid -g cumulusid -m 0700`; anything else is drift and
+ * fails loudly instead of being "fixed" silently. Mode/owner checks are POSIX-only.
+ * `uid` is injectable for tests. Throws Inf512DirError; returns the lstat result when safe.
+ */
+export function checkBackupDir(dir, { platform = process.platform, uid = process.getuid?.() } = {}) {
+  let st;
+  try { st = lstatSync(dir); }
+  catch (e) { throw new Inf512DirError(`backups dir ${dir} is not accessible (${e.code ?? e.message})`); }
+  if (st.isSymbolicLink()) throw new Inf512DirError(`backups dir ${dir} is a symlink; refusing to follow it`);
+  if (!st.isDirectory()) throw new Inf512DirError(`backups dir ${dir} is not a directory`);
+  if (platform === "win32") return st;
+  if ((st.mode & 0o077) !== 0) {
+    throw new Inf512DirError(
+      `backups dir ${dir} has mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}; ` +
+      "it must not be group/world-accessible (expected 0700)");
+  }
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Inf512DirError(`backups dir ${dir} is owned by uid ${st.uid}, not by the running user (uid ${uid})`);
+  }
+  return st;
+}
 
 function pgDump() {
   // CID_PG_DUMP overrides the binary (used by the test harness; on the server
@@ -199,6 +231,7 @@ function cmdBackup() {
   const master = loadMaster();
   const dir = dumpDir();
   const name = stem();
+  try { checkBackupDir(dir); } catch (e) { die(`${e.message}; nothing dumped, nothing pruned`); }
   log("dumping cumulus_id …");
   const dump = pgDump();
   if (dump.length < F.XTS_MIN_LEN) die("pg_dump produced a suspiciously small stream");

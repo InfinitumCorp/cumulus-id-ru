@@ -9,6 +9,7 @@ KEY=$(node -e 'process.stdout.write(require("crypto").randomBytes(64).toString("
 export INF512_MASTER_KEY="$KEY"
 TMP=$(mktemp -d)
 BIN="$TMP/bin"; mkdir -p "$BIN" "$TMP/backups"
+chmod 700 "$TMP/backups" # like setup.sh; the backup job refuses a group/world-accessible dir
 trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL $*" >&2; exit 1; }
