@@ -36,7 +36,7 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) export CID_PG_DUMP="$BIN/pg_dump.cmd
 
 echo "== backup seals the dump =="
 node scripts/inf512-backup.mjs backup > "$TMP/backup.log" 2>&1 || fail "backup exited $?"
-SEALED=$(ls "$TMP/backups"/cumulus_id-*.dump.inf5 | head -1)
+SEALED=$(find "$TMP/backups" -maxdepth 1 -type f -name 'cumulus_id-*.dump.inf5' | sort | head -n 1)
 [ -n "$SEALED" ] || fail "no sealed dump produced"
 grep -q "plaintext originals\|sealed legacy\|sealed cumulus_id" "$TMP/backup.log" || true # log wording may vary
 assert_gcm_env "$SEALED"
@@ -62,7 +62,9 @@ node -e '
 if node scripts/inf512-backup.mjs open "$SEALED.tampered" "$TMP/tampered.out" >/dev/null 2>&1; then
   fail "tampered envelope opened without error"
 fi
-[ ! -s "$TMP/tampered.out" ] && echo "ok   tamper detected, no plaintext written"
+# A plain `[ ] && echo` is exempt from set -e, so a leak would pass silently; fail explicitly.
+[ ! -s "$TMP/tampered.out" ] || fail "tampered open wrote plaintext to $TMP/tampered.out"
+echo "ok   tamper detected, no plaintext written"
 
 echo "== wrong key must fail =="
 export INF512_MASTER_KEY
@@ -86,11 +88,12 @@ node scripts/inf512-backup.mjs backup >/dev/null 2>&1 || fail "second backup exi
 [ -f "$TMP/backups/cumulus_id-20261101.dump.inf5" ] || fail "legacy dump not sealed"
 [ ! -f "$TMP/backups/cumulus_id-20261101.dump" ] || fail "legacy plaintext original not removed"
 node scripts/inf512-backup.mjs open "$TMP/backups/cumulus_id-20261101.dump.inf5" "$TMP/migrated.dump" \
-  && grep -q "PGDMP legacy" "$TMP/migrated.dump" || fail "migrated dump does not round-trip"
+  || fail "open of migrated dump exited $?"
+grep -q "PGDMP legacy" "$TMP/migrated.dump" || fail "migrated dump does not round-trip"
 echo "ok   migrated + verified"
 
 echo "== prune keeps at most 7 sealed dumps =="
-COUNT=$(ls "$TMP/backups"/*.dump.inf5 | wc -l)
+COUNT=$(find "$TMP/backups" -maxdepth 1 -type f -name '*.dump.inf5' | wc -l | tr -d ' ')
 [ "$COUNT" -le 7 ] || fail "expected <=7 sealed dumps, found $COUNT"
 echo "ok   $COUNT sealed dumps kept"
 
