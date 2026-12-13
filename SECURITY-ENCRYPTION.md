@@ -53,6 +53,18 @@ unencrypted copy, so the sealer targets exactly that.
   and open fails.
 - XTS requires plaintext ≥ 16 bytes; the tool refuses to seal anything smaller.
 
+## Checking that backups are still being made
+
+`cumulus-id-backup-check.timer` runs `inf512-backup.mjs status 26` daily at 05:00 UTC, as
+`cumulusid`, without the master key or network access. It fails when the newest dated backup is
+missing, is not an INF5 envelope, or is over 26 hours old. It reads the header only; the MAC is
+checked when the backup is written, and by `verify` with the key. No alert leaves the server:
+
+```sh
+systemctl --failed
+journalctl -u cumulus-id-backup-check -u cumulus-id-backup -n 50
+```
+
 ## Restoring a backup
 
 Run as `cumulusid` (it owns the backups directory and the database). The dump is streamed into
@@ -78,13 +90,14 @@ move the pin (to a commit already on `main`) whenever `scripts/inf512-backup.mjs
 
 ## Tests
 
-`node --test test/` runs 16 tests against the frozen KAT vectors
+`node --test test/*.test.mjs tools/inf512/*.test.mjs` checks the frozen KAT vectors
 (`third_party/inf512-v1/vectors/inf512-v1.json`): known answers for SHA-512, HMAC-SHA-512,
 HKDF-SHA-512, GCM (Node + WebCrypto byte-parity), XTS raw blocks, IEEE 1619 vector 10, Argon2id;
 round-trip through the real repo call path; tamper/wrong-key/wrong-info rejection; loud failure on
-missing/garbage master keys; migration idempotence; retention pruning. `bash test/harness.sh` is
-an end-to-end run of the actual CLI (stubbed `pg_dump`): seal → restore byte-identical → tamper →
-wrong key → missing key → legacy migration → prune.
+missing/garbage master keys; verify-before-rename; backups dir safety; backup freshness; migration
+idempotence; retention pruning. It also checks the systemd units in `setup.sh`, the sealer pin and
+`check.sh`. `bash test/harness.sh` is an end-to-end run of the actual CLI (stubbed `pg_dump`):
+seal → restore byte-identical → tamper → wrong key → missing key → legacy migration → prune.
 
 ## Honest scope: what is deliberately NOT covered
 

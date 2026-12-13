@@ -13,9 +13,48 @@ check "OIDC discovery" 200 "$BASE/.well-known/openid-configuration"
 check "HTTP redirects to HTTPS" 301 "${BASE/https:/http:}/"
 issuer=$(curl -s --max-time 20 "$BASE/.well-known/openid-configuration" | sed -n 's/.*"issuer" *: *"\([^"]*\)".*/\1/p')
 if [ "$issuer" = "$BASE/realms/cumulus" ]; then echo "ok   issuer is $issuer"; else echo "FAIL issuer: '$issuer'"; fail=1; fi
-cookie=$(curl -s -D - -o /dev/null --max-time 20 "$BASE/" | grep -i '^set-cookie' | grep -io 'domain=[^;]*' | head -1)
-case "$cookie" in
-  ""|*ru-id.cumuluscloud.app*) echo "ok   cookie scope ${cookie:-host-only}" ;;
-  *) echo "FAIL cookie scope $cookie (must stay on ru-id)"; fail=1 ;;
-esac
+# The redirect must go to this same site over HTTPS, not merely answer 301.
+to=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 "${BASE/https:/http:}/")
+if [ "$to" = "$BASE/" ]; then echo "ok   redirect target $to"; else echo "FAIL redirect target: '$to', want $BASE/"; fail=1; fi
+
+# Response headers of the home page: HSTS and every cookie it sets. Cookie values are never printed.
+host=${BASE#*://}
+host=${host%%[/:]*}
+if ! headers=$(curl -s -D - -o /dev/null --max-time 20 "$BASE/" | tr -d '\r'); then
+  echo "FAIL response headers: no response from $BASE/"
+  exit 1
+fi
+
+hsts=$(printf '%s\n' "$headers" | grep -i '^strict-transport-security:' | head -n 1)
+age=$(printf '%s' "$hsts" | tr '[:upper:]' '[:lower:]' | sed -n 's/.*max-age="\{0,1\}\([0-9][0-9]*\).*/\1/p')
+if [ -n "$age" ] && [ "$age" -ge 31536000 ]; then
+  echo "ok   HSTS max-age=$age"
+else
+  echo "FAIL HSTS: max-age '${age:-missing}', want at least 31536000"
+  fail=1
+fi
+
+# Each cookie must be Secure, HttpOnly, SameSite, and host-only or scoped to exactly this host.
+cookies=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  cookies=$((cookies + 1))
+  value=${line#*:}
+  name=${value%%=*}
+  name=${name# }
+  # ";attr;attr;" in lower case without spaces, leaving out the name=value pair.
+  attrs=";$(printf '%s' "$value" | sed 's/^[^;]*//' | tr -d ' ' | tr '[:upper:]' '[:lower:]');"
+  bad=
+  case "$attrs" in *";secure;"*) ;; *) bad="$bad no-Secure" ;; esac
+  case "$attrs" in *";httponly;"*) ;; *) bad="$bad no-HttpOnly" ;; esac
+  case "$attrs" in *";samesite="*) ;; *) bad="$bad no-SameSite" ;; esac
+  rest=$attrs
+  while [[ $rest == *";domain="* ]]; do
+    rest=${rest#*;domain=}
+    domain=${rest%%;*}
+    [ "${domain#.}" = "$host" ] || bad="$bad domain=$domain"
+  done
+  if [ -z "$bad" ]; then echo "ok   cookie $name"; else echo "FAIL cookie $name:$bad"; fail=1; fi
+done <<<"$(printf '%s\n' "$headers" | grep -i '^set-cookie:')"
+[ "$cookies" -gt 0 ] || echo "ok   no cookies set on /"
 exit $fail

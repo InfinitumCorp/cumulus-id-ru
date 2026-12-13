@@ -23,6 +23,8 @@
 //                         Refuses (exit 2, before pg_dump runs) a backups dir that is a
 //                         symlink, not a directory, group/world-accessible or not owned
 //                         by the running user (setup.sh creates it 0700 cumulusid)
+//   status [MAX_HOURS]    exit 2 unless the newest dated backup is a sealed envelope written
+//                         within MAX_HOURS (default 26). Needs no key (header only, no MAC)
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
 //   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
 //                         also authenticates the whole envelope (MAC + info binding),
@@ -39,6 +41,7 @@ import { openXts, sealXts, tweakFromSector } from "../third_party/inf512-v1/dist
 const PRODUCT = "cumulus-id-ru";
 const PURPOSE = "db-backup";
 const KEEP = 7;
+const MAX_AGE_HOURS = 26; // nightly job + slack
 
 const log = (...m) => console.log("[cumulus-id]", ...m);
 const die = (msg) => {
@@ -301,6 +304,44 @@ function cmdVerify(file) {
   );
 }
 
+/** There is no recent, sealed backup (see checkFreshness). */
+export class Inf512StaleError extends Error {}
+
+/**
+ * Catches a nightly job that silently stopped producing backups. Takes the newest dated backup
+ * by name (cumulus_id-YYYYMMDD; `-legacy` migrations are not counted, their mtime is the
+ * migration time) and requires an INF5 header and an mtime within maxAgeHours. Needs no key, so
+ * it does not authenticate the body; the backup job does that when it writes the file.
+ * Returns { file, ageHours }; throws Inf512StaleError. `now` is injectable for tests.
+ */
+export function checkFreshness(dir, { maxAgeHours = MAX_AGE_HOURS, now = Date.now() } = {}) {
+  const newest = readdirSync(dir).filter((f) => /^cumulus_id-\d{8}\.dump\.inf5$/.test(f)).sort().pop();
+  if (!newest) throw new Inf512StaleError(`no sealed backup in ${dir}`);
+  const file = join(dir, newest);
+  const st = lstatSync(file);
+  if (!st.isFile()) throw new Inf512StaleError(`newest backup ${file} is not a regular file`);
+  if (!isSealed(readFileSync(file))) throw new Inf512StaleError(`newest backup ${file} is not an INF5 envelope`);
+  const ageHours = (now - st.mtimeMs) / 3_600_000;
+  if (ageHours > maxAgeHours) {
+    throw new Inf512StaleError(
+      `newest backup ${file} is ${ageHours.toFixed(1)}h old (limit ${maxAgeHours}h)`);
+  }
+  return { file, ageHours };
+}
+
+function cmdStatus(hours) {
+  const maxAgeHours = hours === undefined ? MAX_AGE_HOURS : Number(hours);
+  if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) die(`MAX_HOURS must be a positive number, got '${hours}'`);
+  const dir = dumpDir();
+  try {
+    checkBackupDir(dir);
+    const r = checkFreshness(dir, { maxAgeHours });
+    log(`backup ok: ${r.file}, ${r.ageHours.toFixed(1)}h old (limit ${maxAgeHours}h)`);
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  }
+}
+
 /** True when run directly (not imported by tests). */
 function invokedAsMain() {
   const main = process.argv[1];
@@ -312,8 +353,9 @@ if (invokedAsMain()) {
     const [, , cmd, ...args] = process.argv;
     if (cmd === "open") { cmdOpen(...args); }
     else if (cmd === "verify") { cmdVerify(args[0]); }
+    else if (cmd === "status") { cmdStatus(args[0]); }
     else if (cmd === undefined || cmd === "backup") { cmdBackup(); }
-    else die(`unknown command '${cmd}' (use: backup | open FILE [-|OUT] | verify FILE)`);
+    else die(`unknown command '${cmd}' (use: backup | open FILE [-|OUT] | verify FILE | status [MAX_HOURS])`);
   } catch (e) {
     if (e instanceof Inf512KeyError) die(e.message);
     throw e;
