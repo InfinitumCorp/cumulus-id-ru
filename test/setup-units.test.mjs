@@ -105,7 +105,8 @@ for (const [unit, families] of [
 }
 
 test("secret files are created owner-only", () => {
-  assert.match(SETUP, /sudo sh -c "umask 077; node -e [^\n]*> \/etc\/cumulus-id\/inf512-master-key"/);
+  assert.match(SETUP, /^MASTER_KEY=\/etc\/cumulus-id\/inf512-master-key$/m);
+  assert.match(SETUP, /sudo sh -c "umask 077; rm -f \$MASTER_KEY\.new && [^\n]*node -e [^\n]*> \$MASTER_KEY\.new && [^\n]*mv -f \$MASTER_KEY\.new \$MASTER_KEY"/);
   assert.match(SETUP, /sudo chmod 600 \/etc\/cumulus-id\/inf512-master-key/);
   assert.match(SETUP, /sudo chmod 600 \/etc\/cumulus-id\/oidc-signing-key\.jwk/);
   assert.match(SETUP, /sudo chmod 600 \/etc\/cumulus-id\/env/);

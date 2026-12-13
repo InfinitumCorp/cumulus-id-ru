@@ -29,6 +29,9 @@ unencrypted copy, so the sealer targets exactly that.
   by `setup.sh` with Node's CSPRNG, stored hex at `/etc/cumulus-id/inf512-master-key`,
   mode `0600 root:root`. Same handling as the existing OIDC signing key.
 - Never committed, never printed, never copied off the server.
+- `setup.sh` generates it only when the file is missing or empty, and moves it into place only once all
+  128 characters are written. If it is missing or empty while sealed backups exist, `setup.sh` stops:
+  restore the key from a disk snapshot, or move those backups elsewhere.
 - At dump time the backup unit's `ExecStartPre` copies it to `/run/inf512-master-key`
   (`0400 cumulusid`) and the job reads it via `INF512_MASTER_KEY`; it does not sit in the env
   file or any unit file.

@@ -62,8 +62,12 @@ sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
-if ! sudo test -f /etc/cumulus-id/oidc-signing-key.jwk; then
+# An empty file holds no key (a generation that died), so it is made again instead of kept.
+if ! sudo test -s /etc/cumulus-id/oidc-signing-key.jwk; then
+  sudo rm -f /etc/cumulus-id/oidc-signing-key.jwk
   sudo /usr/local/bin/node "$REL/apps/spectre/scripts/generate-oidc-key.mjs" /etc/cumulus-id/oidc-signing-key.jwk | grep -v '^  npx' || true
+  sudo test -s /etc/cumulus-id/oidc-signing-key.jwk \
+    || { echo "[cumulus-id] FAILED: the OpenID Connect signing key was not generated" >&2; exit 1; }
 fi
 sudo chmod 600 /etc/cumulus-id/oidc-signing-key.jwk
 
@@ -96,8 +100,17 @@ done
 # Generated here once, root-only, never printed or copied off the server (same
 # handling as the OIDC signing key). The service itself does not need it; only
 # the backup job does, via /run at dump time.
-if ! sudo test -f /etc/cumulus-id/inf512-master-key; then
-  sudo sh -c "umask 077; node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > /etc/cumulus-id/inf512-master-key"
+# It is written beside its final name and moved there only when complete, so a failed run never
+# leaves an empty or short key behind for later runs to keep.
+MASTER_KEY=/etc/cumulus-id/inf512-master-key
+if ! sudo test -s "$MASTER_KEY"; then
+  # A new key cannot open old backups, and seven nights of new ones would rotate those out.
+  if [ -n "$(sudo find /var/lib/cumulus-id/backups -name '*.inf5' -print -quit 2>/dev/null)" ]; then
+    echo "[cumulus-id] FAILED: $MASTER_KEY is missing or empty, but sealed backups exist. Restore the key (disk snapshot), or move those backups elsewhere, then run again." >&2
+    exit 1
+  fi
+  sudo sh -c "umask 077; rm -f $MASTER_KEY.new && /usr/local/bin/node -e 'process.stdout.write(require(\"crypto\").randomBytes(64).toString(\"hex\"))' > $MASTER_KEY.new && [ \$(wc -c < $MASTER_KEY.new) -eq 128 ] && mv -f $MASTER_KEY.new $MASTER_KEY" \
+    || { echo "[cumulus-id] FAILED: the backup master key was not generated" >&2; exit 1; }
 fi
 sudo chmod 600 /etc/cumulus-id/inf512-master-key
 
