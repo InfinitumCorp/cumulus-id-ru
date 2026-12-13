@@ -7,7 +7,7 @@ Cumulus://ID for Russian accounts, at **https://ru-id.cumuluscloud.app**, on the
 - Nothing leaves Russia: no Claude, no social sign-in, no outside mail or SMS providers. `setup.sh` refuses to run if any of their keys are set.
 - The OpenID Connect signing key is generated on the server (`/etc/cumulus-id/oidc-signing-key.jwk`, root-only). It is never printed, copied or committed.
 - Data: `/var/lib/cumulus-id`, covered by the daily Yandex disk snapshots (`daily-data-servers`, 7 kept).
-- Accounts, passkeys and sessions: Postgres on this server (`cumulus_id` database), reached over the local socket as the service user, so there is no database password (`CUMULUS_STORE=postgres`). The first start copies `cid.json` in and checks every row; `cid.json` stays as the rollback copy (`CUMULUS_STORE=document` in `/etc/cumulus-id/env`). A nightly `pg_dump` is sealed with inf512-v1 (512-bit key material, AES-256-XTS + HMAC-SHA-512) before it lands in `/var/lib/cumulus-id/backups` (7 kept) — see `SECURITY-ENCRYPTION.md`. Pre-existing plaintext dumps are sealed in place on the first run after upgrade.
+- Accounts, passkeys and sessions: Postgres on this server (`cumulus_id` database), reached over the local socket as the service user, so there is no database password (`CUMULUS_STORE=postgres`). The first start copies `cid.json` in and checks every row; `cid.json` stays as the rollback copy (`CUMULUS_STORE=document` in `/etc/cumulus-id/env`). A nightly `pg_dump` is sealed with inf512-v1 (512-bit key material, AES-256-XTS + HMAC-SHA-512) before it lands in `/var/lib/cumulus-id/backups` (7 kept) — see `SECURITY-ENCRYPTION.md`. Each sealed file is read back from disk, authenticated and compared with the dump before it replaces anything; if that fails the job exits 2 and prunes nothing, so a bad write never rotates out a good backup. Pre-existing plaintext dumps are sealed in place on the first run after upgrade, and the plaintext is deleted only after its sealed copy passes the same check.
 
 Not to be confused with `ru.id.cumuluscloud.app`, which is a mirror that forwards to the US issuer.
 
@@ -15,7 +15,7 @@ Not to be confused with `ru.id.cumuluscloud.app`, which is a mirror that forward
 
 - `scripts/setup.sh`: run on the server (`ssh cumulus-id-russia 'bash -s' < scripts/setup.sh`). Safe to re-run; bump `SHA` to upgrade. Also provisions the inf512-v1 master key (`/etc/cumulus-id/inf512-master-key`, root-only, generated on the server, never committed) and the sealed-backup job.
 - `scripts/check.sh`: checks the live site (home, OIDC discovery, issuer, HTTPS redirect, cookie scope).
-- `scripts/inf512-backup.mjs`: seal/open/verify the encrypted database backups (`backup | open FILE [-|OUT] | verify FILE`). Needs `INF512_MASTER_KEY`; without it the nightly job fails loudly rather than writing plaintext.
+- `scripts/inf512-backup.mjs`: seal/open/verify the encrypted database backups (`backup | open FILE [-|OUT] | verify FILE`). Needs `INF512_MASTER_KEY`; without it the nightly job fails loudly rather than writing plaintext. `verify FILE` with the key set checks the MAC end to end (exit 2 on tamper, wrong key or a renamed file; no plaintext written); without the key it only parses the header and says so.
 - `test/crypto.test.mjs` + `test/harness.sh`: `node --test test/` and `bash test/harness.sh`.
 
 ## Status

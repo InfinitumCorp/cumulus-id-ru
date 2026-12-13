@@ -18,9 +18,12 @@
 // that leaves the box. The service itself does not need this key to run.
 //
 // Commands:
-//   backup                dump + seal + migrate legacy plaintext dumps + prune
+//   backup                dump + seal (read-back verified) + migrate legacy plaintext
+//                         dumps + prune; nothing is pruned or deleted if a seal fails
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
-//   verify FILE           print envelope header facts
+//   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
+//                         also authenticates the whole envelope (MAC + info binding),
+//                         exit 2 on tamper/wrong key, and never writes plaintext
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -117,6 +120,35 @@ function writeAtomic(target, buf) {
   }
 }
 
+/** Thrown when a freshly sealed file does not read back to the exact plaintext it was made from. */
+export class Inf512SelfCheckError extends Error {}
+
+/**
+ * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the bytes
+ * actually on disk have been read back, authenticated (HMAC + id binding) and compared with
+ * `plain`. Checked on the temp file before the rename, so a bad seal or a short/corrupt write
+ * never replaces an existing file, and callers (prune, legacy plaintext removal) never act on a
+ * backup that cannot be restored. `seal` is injectable for tests only.
+ */
+export function writeSealedVerified(target, master, plain, id, seal = sealDump) {
+  const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, seal(master, plain, id), { mode: 0o600, flag: "wx" });
+    let back;
+    try { back = openDump(master, readFileSync(tmp), id); }
+    catch (e) {
+      throw new Inf512SelfCheckError(`${target}: sealed file failed read-back (${e instanceof Error ? e.message : e})`);
+    }
+    const same = Buffer.from(back.buffer, back.byteOffset, back.length).equals(
+      Buffer.from(plain.buffer, plain.byteOffset, plain.length));
+    back.fill(0);
+    if (!same) throw new Inf512SelfCheckError(`${target}: sealed file does not round-trip to the dump`);
+    renameSync(tmp, target);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
 /**
  * Envelope id for sealing legacy `<base>.dump`. Normally `<base>`; if `<base>.dump.inf5` already
  * exists (e.g. today's freshly sealed backup shares the date stem), never clobber it: use
@@ -144,7 +176,8 @@ export function migrateLegacy(dir, master) {
     if (isSealed(buf)) continue;                          // already INF5: leave it
     if (buf.length < F.XTS_MIN_LEN) continue;             // degenerate/truncated: not ours to guess
     const id = legacyTargetId(dir, f.slice(0, -".dump".length));
-    writeAtomic(join(dir, `${id}.dump.inf5`), sealDump(master, buf, id));
+    // Self-checked: the plaintext original is only removed once its sealed copy restores.
+    writeSealedVerified(join(dir, `${id}.dump.inf5`), master, buf, id);
     rmSync(src);
     moved.push(f);
   }
@@ -169,9 +202,15 @@ function cmdBackup() {
   log("dumping cumulus_id …");
   const dump = pgDump();
   if (dump.length < F.XTS_MIN_LEN) die("pg_dump produced a suspiciously small stream");
-  writeAtomic(join(dir, `${name}.dump.inf5`), sealDump(master, dump, name));
-  log(`sealed ${name}.dump.inf5 (${dump.length} bytes plaintext, inf512-v1 XTS+HMAC)`);
-  for (const f of migrateLegacy(dir, master)) log(`sealed legacy plaintext dump ${f}`);
+  // Read back + authenticated + compared before anything is pruned: a bad seal or write must
+  // never rotate a good older backup out. Any failure exits 2 with the old backups intact.
+  try {
+    writeSealedVerified(join(dir, `${name}.dump.inf5`), master, dump, name);
+    log(`sealed ${name}.dump.inf5 (${dump.length} bytes plaintext, inf512-v1 XTS+HMAC, read-back verified)`);
+    for (const f of migrateLegacy(dir, master)) log(`sealed legacy plaintext dump ${f}`);
+  } catch (e) {
+    die(`${e instanceof Error ? e.message : e}; nothing pruned`);
+  }
   prune(dir);
 }
 
@@ -194,12 +233,38 @@ function cmdOpen(file, out) {
   else writeAtomic(out, pt);
 }
 
+/**
+ * Checks a sealed backup without writing plaintext anywhere. Header-only parsing cannot see a
+ * flipped ciphertext byte or a truncated body, so when a key is supplied the envelope is fully
+ * opened in memory (HMAC over header+ct, id bound via the file name) and the result discarded.
+ * Returns { header, authenticated }; throws on any failure. Exported for tests.
+ */
+export function verifyEnvelope(file, env = process.env) {
+  const target = resolve(file);
+  const env_ = readFileSync(target);
+  F.parseHeader(env_);
+  const header = `inf512-v1 envelope, alg=${env_[5]} (${env_[5] === F.ALG_XTS ? "xts+hmac" : "gcm"}), kdf=${env_[6]}, ${env_.length} bytes`;
+  const raw = env.INF512_MASTER_KEY;
+  if (!raw || raw.trim() === "") return { header, authenticated: false };
+  const master = loadMaster(env); // a set-but-invalid key is an operator error: fail loudly
+  if (env_[5] !== F.ALG_XTS) throw new Error("not an XTS+HMAC backup envelope");
+  const pt = openDump(master, env_, envelopeId(target));
+  pt.fill(0);
+  return { header, authenticated: true };
+}
+
 function cmdVerify(file) {
-  let env_;
-  try { env_ = readFileSync(resolve(file)); } catch (e) { die(`cannot read ${e.message}`); }
-  try { F.parseHeader(env_); } catch (e) { die(`bad envelope header: ${e.message}`); }
+  if (!file) die("verify needs a FILE");
+  const target = resolve(file);
+  if (!existsSync(target)) die(`cannot read ${target}`);
+  let r;
+  try { r = verifyEnvelope(target); }
+  catch (e) {
+    if (e instanceof Inf512KeyError) throw e;
+    die(`${target}: verify failed (${e instanceof Error ? e.message : e}). Wrong key, wrong name, or damaged file.`);
+  }
   console.log(
-    `${resolve(file)}: inf512-v1 envelope, alg=${env_[5]} (${env_[5] === F.ALG_XTS ? "xts+hmac" : "gcm"}), kdf=${env_[6]}, ${env_.length} bytes`,
+    `${target}: ${r.header}, ${r.authenticated ? "MAC ok (authenticated)" : "header only (MAC not checked: INF512_MASTER_KEY not set)"}`,
   );
 }
 
