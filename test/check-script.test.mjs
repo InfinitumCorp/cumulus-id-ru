@@ -1,0 +1,95 @@
+// Runs scripts/check.sh (the live-site check) against a stubbed curl, so its pass/fail rules are
+// tested without the network.
+//
+// Run: node --test test/*.test.mjs
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
+const REPO = new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const BASE = "https://ru-id.cumuluscloud.app";
+const skip = process.platform === "win32" && "needs a POSIX curl stub";
+
+const HSTS = "Strict-Transport-Security: max-age=31536000";
+const GOOD = "Set-Cookie: sid=s3cr3tvalue; HttpOnly; Path=/; SameSite=Lax; Secure";
+
+// The URL is the last argument of every curl call in check.sh.
+const STUB = `#!/bin/sh
+for url; do :; done
+case "$*" in
+  *'%{redirect_url}'*) printf '%s' "$STUB_REDIRECT" ;;
+  *'%{http_code}'*) case "$url" in http://*) printf 301 ;; *) printf 200 ;; esac ;;
+  *'-D -'*) printf '%s' "$STUB_HEADERS"; exit "$STUB_HEADERS_EXIT" ;;
+  *) printf '{"issuer":"${BASE}/realms/cumulus"}' ;;
+esac
+`;
+
+function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0 } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "cid-check-"));
+  try {
+    writeFileSync(join(dir, "curl"), STUB);
+    chmodSync(join(dir, "curl"), 0o755);
+    const r = spawnSync("bash", [join(REPO, "scripts", "check.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${dir}${delimiter}${process.env.PATH}`,
+        BASE,
+        STUB_REDIRECT: redirect,
+        STUB_HEADERS: ["HTTP/2 200", ...headers, "", ""].join("\r\n"),
+        STUB_HEADERS_EXIT: String(headersExit),
+      },
+    });
+    return { code: r.status, out: r.stdout + r.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("check.sh passes a healthy site and never prints cookie values", { skip }, () => {
+  const scoped = "set-cookie: next=abc; HttpOnly; SameSite=Lax; Domain=ru-id.cumuluscloud.app; Secure";
+  const r = run({ headers: [HSTS, GOOD, scoped] });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /ok {3}cookie sid/);
+  assert.match(r.out, /ok {3}cookie next/);
+  assert.ok(!r.out.includes("s3cr3tvalue"), r.out);
+  const none = run({ headers: [HSTS] });
+  assert.equal(none.code, 0, none.out);
+});
+
+test("check.sh fails when any cookie is weak or scoped outside this host", { skip }, () => {
+  const cases = {
+    "no-Secure": "Set-Cookie: a=1; HttpOnly; SameSite=Lax",
+    "no-HttpOnly": "Set-Cookie: a=1; Secure; SameSite=Lax",
+    "no-SameSite": "Set-Cookie: a=1; Secure; HttpOnly",
+    "domain=cumuluscloud.app": `${GOOD}; Domain=cumuluscloud.app`,
+    "domain=evil-ru-id.cumuluscloud.app": `${GOOD}; Domain=evil-ru-id.cumuluscloud.app`,
+  };
+  for (const [reason, cookie] of Object.entries(cases)) {
+    // The good cookie comes first: every cookie is checked, not only the first.
+    const r = run({ headers: [HSTS, GOOD, cookie] });
+    assert.equal(r.code, 1, `${reason}: ${r.out}`);
+    assert.ok(r.out.includes(reason), `${reason}: ${r.out}`);
+  }
+  // A cookie value that looks like an attribute does not count as one.
+  const r = run({ headers: [HSTS, "Set-Cookie: secure=1; HttpOnly; SameSite=Lax"] });
+  assert.equal(r.code, 1, r.out);
+});
+
+test("check.sh fails on missing or short HSTS, a wrong redirect, or no response", { skip }, () => {
+  for (const headers of [[GOOD], ["Strict-Transport-Security: max-age=300", GOOD]]) {
+    const r = run({ headers });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAIL HSTS/);
+  }
+  const redirect = run({ redirect: "http://elsewhere.example/" });
+  assert.equal(redirect.code, 1, redirect.out);
+  assert.match(redirect.out, /FAIL redirect target/);
+  const dead = run({ headers: [], headersExit: 28 });
+  assert.equal(dead.code, 1, dead.out);
+  assert.match(dead.out, /FAIL response headers/);
+});
