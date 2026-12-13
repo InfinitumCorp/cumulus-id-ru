@@ -53,6 +53,18 @@ unencrypted copy, so the sealer targets exactly that.
   and open fails.
 - XTS requires plaintext ≥ 16 bytes; the tool refuses to seal anything smaller.
 
+## Checking that backups are still being made
+
+`cumulus-id-backup-check.timer` runs `inf512-backup.mjs status 26` daily at 05:00 UTC, as
+`cumulusid`, without the master key or network access. It fails when the newest dated backup is
+missing, is not an INF5 envelope, or is over 26 hours old. It reads the header only; the MAC is
+checked when the backup is written, and by `verify` with the key. No alert leaves the server:
+
+```sh
+systemctl --failed
+journalctl -u cumulus-id-backup-check -u cumulus-id-backup -n 50
+```
+
 ## Restoring a backup
 
 Run as `cumulusid` (it owns the backups directory and the database). The dump is streamed into

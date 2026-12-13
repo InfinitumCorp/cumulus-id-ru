@@ -171,8 +171,39 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+# A job that stops running reports nothing, so check separately each day that last night's backup
+# exists: this unit fails (systemctl --failed, journal) when the newest one is over 26h old.
+# It needs no key and no network. After= makes it wait for a catch-up backup at boot.
+sudo tee /etc/systemd/system/cumulus-id-backup-check.service >/dev/null <<'UNIT'
+[Unit]
+Description=Cumulus://ID (Russia) check that a recent sealed backup exists
+After=cumulus-id-backup.service
+
+[Service]
+Type=oneshot
+User=cumulusid
+Group=cumulusid
+ExecStart=/usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs status 26
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+UNIT
+sudo tee /etc/systemd/system/cumulus-id-backup-check.timer >/dev/null <<'UNIT'
+[Unit]
+Description=Daily Cumulus://ID (Russia) backup freshness check
+
+[Timer]
+OnCalendar=*-*-* 05:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
+sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
 sudo systemctl restart cumulus-id
 for _ in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null && break; sleep 1; done

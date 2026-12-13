@@ -55,6 +55,23 @@ test("backup unit: master key copy in /run is removed after every run", () => {
     "ExecStopPost must run as root (+) and delete the key copy");
 });
 
+test("backup check unit: daily, keyless, read-only, after the backup", () => {
+  const unit = heredocFor("/etc/systemd/system/cumulus-id-backup-check.service");
+  const d = serviceDirectives(unit);
+  assert.deepEqual(d.get("User"), ["cumulusid"]);
+  assert.deepEqual(d.get("ProtectSystem"), ["strict"]);
+  assert.deepEqual(d.get("PrivateNetwork"), ["true"]);
+  assert.deepEqual(d.get("NoNewPrivileges"), ["true"]);
+  assert.equal(d.get("ReadWritePaths"), undefined, "the check must not be able to write backups");
+  assert.ok(!unit.includes("master-key"), "the check must not be given the master key");
+  assert.match(d.get("ExecStart")[0], /inf512-backup\.mjs status 26$/);
+  assert.match(unit, /^After=cumulus-id-backup\.service$/m);
+
+  const at = (name) => heredocFor(`/etc/systemd/system/${name}`).match(/^OnCalendar=\*-\*-\* (\S+) UTC$/m)[1];
+  assert.ok(at("cumulus-id-backup-check.timer") > at("cumulus-id-backup.timer"), "check runs after the backup");
+  assert.match(SETUP, /systemctl enable --now cumulus-id-backup-check\.timer/);
+});
+
 test("main unit keeps its hardening", () => {
   const d = serviceDirectives(heredocFor("/etc/systemd/system/cumulus-id.service"));
   assert.deepEqual(d.get("User"), ["cumulusid"]);

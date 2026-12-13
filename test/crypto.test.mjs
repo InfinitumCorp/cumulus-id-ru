@@ -14,7 +14,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, statSync, symlinkSync, utimesSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +28,7 @@ import * as F from "../third_party/inf512-v1/dist/src/format.js";
 import {
   Inf512DirError,
   Inf512KeyError,
-  checkBackupDir,
+  checkBackupDir, checkFreshness, Inf512StaleError,
   envelopeId,
   isSealed,
   loadMaster,
@@ -512,5 +512,61 @@ test("backup CLI: an unsafe backups dir exits 2 before pg_dump runs and prunes n
     r = run(bdir); // sanity: the same dir at 0700 works
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.ok(existsSync(marker));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("checkFreshness: only a recent, sealed, dated backup counts", () => {
+  const dir = freshDir();
+  try {
+    const stale = (re, opts) => assert.throws(() => checkFreshness(dir, opts),
+      (e) => e instanceof Inf512StaleError && re.test(e.message));
+    const put = (name, ageHours, body = sealDump(master, utf8("PGDMP " + "f".repeat(64)), envelopeId(name))) => {
+      const file = join(dir, name);
+      writeFileSync(file, body);
+      const at = new Date(Date.now() - ageHours * 3_600_000);
+      utimesSync(file, at, at);
+      return file;
+    };
+    stale(/no sealed backup/);
+    put("cumulus_id-20261101.dump.inf5", 50);
+    stale(/50\.0h old \(limit 26h\)/);
+    assert.doesNotThrow(() => checkFreshness(dir, { maxAgeHours: 51 }));
+    // A just-migrated legacy file or a plaintext dump must not hide a stopped job.
+    put("cumulus_id-20261101-legacy.dump.inf5", 0);
+    put("cumulus_id-20261102.dump", 0, utf8("PGDMP plaintext " + "p".repeat(64)));
+    stale(/50\.0h old/);
+    const good = put("cumulus_id-20261103.dump.inf5", 2);
+    assert.equal(checkFreshness(dir).file, good);
+    // The newest name decides, even when an older one is fine: an empty or unsealed file fails.
+    put("cumulus_id-20261104.dump.inf5", 0, new Uint8Array(0));
+    stale(/not an INF5 envelope/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("status CLI: exit 0 with a fresh backup and no key; exit 2 when stale or misused", () => {
+  const dir = freshDir();
+  try {
+    const bdir = join(dir, "backups");
+    mkdirSync(bdir, { mode: 0o700 });
+    const cli = join(REPO, "scripts", "inf512-backup.mjs");
+    const env = { ...process.env, CID_BACKUP_DIR: bdir };
+    delete env.INF512_MASTER_KEY;
+    const run = (...args) => spawnSync(process.execPath, [cli, "status", ...args], { env, encoding: "utf8" });
+
+    let r = run();
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /no sealed backup/);
+
+    const file = join(bdir, "cumulus_id-20261101.dump.inf5");
+    writeFileSync(file, sealDump(master, utf8("PGDMP " + "s".repeat(64)), envelopeId(file)));
+    r = run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /backup ok/);
+
+    const old = new Date(Date.now() - 30 * 3_600_000);
+    utimesSync(file, old, old);
+    assert.equal(run().status, 2);
+    assert.equal(run("48").status, 0);
+    for (const bad of ["0", "-1", "soon"]) assert.match(run(bad).stderr, /positive number/, bad);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
