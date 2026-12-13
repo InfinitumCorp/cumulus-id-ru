@@ -45,13 +45,19 @@ log "postgres $(sudo -u postgres psql -qtAc 'SHOW server_version')"
 
 # Code: InfinitumCorp/infinitum-nexus at a pinned commit, only what apps/spectre needs
 REL=/opt/cumulus-id/releases/$SHA
-if ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
+# $REL.partial stays until the download and install have both finished, so a run that died halfway
+# is redone instead of being taken for a complete release because main.ts is already there.
+if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/main.ts"; then
+  sudo touch "$REL.partial"
   sudo rm -rf "$REL"; sudo mkdir -p "$REL"
   curl -fsSL "https://codeload.github.com/InfinitumCorp/infinitum-nexus/tar.gz/$SHA" | sudo tar -xz --strip-components=1 -C "$REL" --no-same-owner
   (cd "$REL" && sudo env "PATH=/usr/local/bin:$PATH" COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     npx -y "pnpm@$PNPM_VERSION" install --filter "@infinitum/spectre..." --frozen-lockfile --reporter=silent)
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
+  sudo rm -f "$REL.partial"
 fi
+# Remember what was current: the health check after the restart rolls back to it.
+PREV=$(sudo readlink /opt/cumulus-id/current || true)
 sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
@@ -99,15 +105,22 @@ sudo chmod 600 /etc/cumulus-id/inf512-master-key
 # vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
 INF512_SRC_SHA=781b94375b5c09d6e1273ed02f3dc3cf0b3db120
 INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
-if ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+if sudo test -f "$INF512_REL.partial" || ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
+  sudo mkdir -p /opt/cumulus-id/inf512
+  sudo touch "$INF512_REL.partial"
   sudo rm -rf "$INF512_REL"; sudo mkdir -p "$INF512_REL"
   curl -fsSL "https://codeload.github.com/InfinitumCorp/cumulus-id-ru/tar.gz/$INF512_SRC_SHA" \
-    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner scripts third_party
+    | sudo tar -xz --strip-components=1 -C "$INF512_REL" --no-same-owner \
+      --wildcards --no-wildcards-match-slash '*/scripts' '*/third_party'
   sudo chown -R root:root "$INF512_REL"; sudo chmod -R a+rX "$INF512_REL"
+  sudo rm -f "$INF512_REL.partial"
 fi
 sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
 log "inf512 backup sealer $INF512_SRC_SHA"
 
+# All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
+# No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
+# copy and remove the keys as root, are not restricted by these settings.
 # The key is one line of JSON. At each start root copies it to /run (readable only by the service user)
 # and the service reads it into its own environment, so it never sits in a unit file or the env file.
 sudo tee /etc/systemd/system/cumulus-id.service >/dev/null <<EOF
@@ -130,6 +143,25 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/cumulus-id /run/postgresql
 PrivateTmp=true
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
@@ -159,6 +191,24 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/cumulus-id/backups /run/postgresql
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup.timer >/dev/null <<'UNIT'
 [Unit]
@@ -189,6 +239,24 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateNetwork=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
 UNIT
 sudo tee /etc/systemd/system/cumulus-id-backup-check.timer >/dev/null <<'UNIT'
 [Unit]
@@ -205,10 +273,39 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
-sudo systemctl restart cumulus-id
-for _ in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null && break; sleep 1; done
-log "local /: $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")"
-log "local discovery: $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/.well-known/openid-configuration")"
+# A deploy whose service does not answer must fail here, not just print the status and carry on.
+http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$PORT$1" || true; }
+healthy() {
+  local root_code discovery_code
+  for _ in $(seq 1 60); do [ "$(http_code /)" = 200 ] && break; sleep 1; done
+  root_code=$(http_code /)
+  discovery_code=$(http_code /.well-known/openid-configuration)
+  log "local /: $root_code"
+  log "local discovery: $discovery_code"
+  [ "$root_code" = 200 ] && [ "$discovery_code" = 200 ]
+}
+# A restart that fails outright is judged by the health check too, so it also rolls back.
+sudo systemctl restart cumulus-id || true
+if ! healthy; then
+  echo "[cumulus-id] FAILED: cumulus-id does not answer after restart (want 200 and 200). Last journal lines:" >&2
+  sudo journalctl -u cumulus-id -n 30 --no-pager -o cat >&2 || true
+  # Only the code goes back: the unit files, the env file and the database stay as they are now.
+  if [ -n "$PREV" ] && [ "$PREV" != "$REL" ] && sudo test -f "$PREV/apps/spectre/src/server/main.ts"; then
+    echo "[cumulus-id] rolling back to $PREV" >&2
+    sudo ln -sfn "$PREV" /opt/cumulus-id/current
+    # A crash loop can hit systemd's start limit, which would refuse this restart.
+    sudo systemctl reset-failed cumulus-id || true
+    sudo systemctl restart cumulus-id || true
+    if healthy; then
+      echo "[cumulus-id] rolled back: the previous release answers. The deploy of $SHA still failed." >&2
+    else
+      echo "[cumulus-id] the previous release does not answer either: the service is down." >&2
+    fi
+  else
+    echo "[cumulus-id] no other earlier release to roll back to" >&2
+  fi
+  exit 1
+fi
 log "storage: $(sudo journalctl -u cumulus-id -n 50 --no-pager -o cat | grep -o 'Cumulus://ID: [^)]*' | tail -1)"
 log "accounts in Postgres: $(sudo -u postgres psql -qtAc 'SELECT count(*) FROM cid_accounts' cumulus_id 2>/dev/null || echo '?')"
 

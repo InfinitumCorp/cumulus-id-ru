@@ -78,7 +78,31 @@ test("main unit keeps its hardening", () => {
   assert.deepEqual(d.get("NoNewPrivileges"), ["true"]);
   assert.deepEqual(d.get("ProtectSystem"), ["strict"]);
   assert.deepEqual(d.get("PrivateTmp"), ["true"]);
+  assert.deepEqual(d.get("UMask"), ["0077"]);
 });
+
+for (const [unit, families] of [
+  ["cumulus-id.service", "AF_UNIX AF_INET AF_INET6 AF_NETLINK"],
+  ["cumulus-id-backup.service", "AF_UNIX"],
+  ["cumulus-id-backup-check.service", "AF_UNIX"],
+]) {
+  test(`${unit}: no capabilities, devices or kernel access; syscall allow-list`, () => {
+    const d = serviceDirectives(heredocFor(`/etc/systemd/system/${unit}`));
+    const want = {
+      CapabilityBoundingSet: "", AmbientCapabilities: "", NoNewPrivileges: "true",
+      PrivateDevices: "true", ProtectKernelTunables: "true", ProtectKernelModules: "true",
+      ProtectKernelLogs: "true", ProtectControlGroups: "true", ProtectClock: "true",
+      ProtectHostname: "true", ProtectProc: "invisible", ProtectHome: "true",
+      RestrictNamespaces: "true", RestrictRealtime: "true", RestrictSUIDSGID: "true",
+      LockPersonality: "true", SystemCallArchitectures: "native",
+      SystemCallFilter: "@system-service", SystemCallErrorNumber: "EPERM",
+      RestrictAddressFamilies: families,
+    };
+    // Exactly one value each: a later repeat would widen or reset the setting.
+    for (const [name, value] of Object.entries(want)) assert.deepEqual(d.get(name), [value], name);
+    assert.equal(d.get("MemoryDenyWriteExecute"), undefined, "Node's JIT cannot run under it");
+  });
+}
 
 test("secret files are created owner-only", () => {
   assert.match(SETUP, /sudo sh -c "umask 077; node -e [^\n]*> \/etc\/cumulus-id\/inf512-master-key"/);
