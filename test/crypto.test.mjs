@@ -26,7 +26,9 @@ import * as N from "../third_party/inf512-v1/dist/src/node.js";
 import * as W from "../third_party/inf512-v1/dist/src/web.js";
 import * as F from "../third_party/inf512-v1/dist/src/format.js";
 import {
+  Inf512DirError,
   Inf512KeyError,
+  checkBackupDir,
   envelopeId,
   isSealed,
   loadMaster,
@@ -407,7 +409,7 @@ test("backup CLI: seals + prunes on success; on a failed write exits 2 and prune
   const dir = freshDir();
   try {
     const bdir = join(dir, "backups");
-    mkdirSync(bdir, { recursive: true });
+    mkdirSync(bdir, { recursive: true, mode: 0o700 });
     const stub = join(dir, "pg_dump");
     writeFileSync(stub, "#!/bin/sh\nprintf 'PGDMP fake custom-format archive payload for the backup CLI test'\n", { mode: 0o755 });
     const old = ["20261101", "20261102", "20261103", "20261104", "20261105", "20261106", "20261107", "20261108"]
@@ -438,5 +440,77 @@ test("backup CLI: seals + prunes on success; on a failed write exits 2 and prune
     assert.ok(!left.includes(old[0]) && !left.includes(old[1]));
     assert.equal(left.at(-1), today);
     assert.match(unutf8(openDump(master, readFileSync(join(bdir, today)), envelopeId(today))), /^PGDMP fake/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("checkBackupDir: refuses symlinked, non-dir, missing, loose-mode and foreign-owned dirs",
+  { skip: process.platform === "win32" && "POSIX modes/symlinks" }, () => {
+  const dir = freshDir();
+  try {
+    const ok = join(dir, "backups");
+    mkdirSync(ok, { mode: 0o700 });
+    chmodSync(ok, 0o700);
+    assert.ok(checkBackupDir(ok).isDirectory(), "0700 dir owned by us is accepted");
+
+    const link = join(dir, "link");
+    symlinkSync(ok, link);
+    assert.throws(() => checkBackupDir(link), (e) => e instanceof Inf512DirError && /symlink/.test(e.message));
+
+    const file = join(dir, "file");
+    writeFileSync(file, "x");
+    assert.throws(() => checkBackupDir(file), /not a directory/);
+    assert.throws(() => checkBackupDir(join(dir, "missing")), /not accessible/);
+
+    for (const mode of [0o750, 0o705, 0o755, 0o777]) {
+      chmodSync(ok, mode);
+      assert.throws(() => checkBackupDir(ok), /group\/world-accessible/, mode.toString(8));
+    }
+    chmodSync(ok, 0o700);
+    const mine = statSync(ok).uid;
+    assert.throws(() => checkBackupDir(ok, { uid: mine + 1 }), /owned by uid/);
+    assert.doesNotThrow(() => checkBackupDir(ok, { uid: mine }));
+    // win32 keeps only the symlink/type checks
+    chmodSync(ok, 0o777);
+    assert.doesNotThrow(() => checkBackupDir(ok, { platform: "win32" }));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("backup CLI: an unsafe backups dir exits 2 before pg_dump runs and prunes nothing",
+  { skip: process.platform === "win32" && "sh pg_dump stub" }, () => {
+  const dir = freshDir();
+  try {
+    const bdir = join(dir, "backups");
+    mkdirSync(bdir, { mode: 0o700 });
+    const marker = join(dir, "pg_dump-ran");
+    const stub = join(dir, "pg_dump");
+    writeFileSync(stub, `#!/bin/sh\ntouch '${marker}'\nprintf 'PGDMP fake custom-format archive payload for the unsafe dir test'\n`, { mode: 0o755 });
+    const old = ["20261101", "20261102", "20261103", "20261104", "20261105", "20261106", "20261107", "20261108"]
+      .map((d) => `cumulus_id-${d}.dump.inf5`);
+    for (const f of old) writeFileSync(join(bdir, f), sealDump(master, utf8("PGDMP old " + "o".repeat(64)), envelopeId(f)));
+    const cli = join(REPO, "scripts", "inf512-backup.mjs");
+    const run = (target) => spawnSync(process.execPath, [cli, "backup"], {
+      env: { ...process.env, CID_PG_DUMP: stub, CID_BACKUP_DIR: target,
+        INF512_MASTER_KEY: Buffer.from(master).toString("hex") },
+      encoding: "utf8",
+    });
+
+    chmodSync(bdir, 0o755);
+    let r = run(bdir);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /mode 0755.*nothing dumped, nothing pruned/);
+
+    chmodSync(bdir, 0o700);
+    const link = join(dir, "backups-link");
+    symlinkSync(bdir, link);
+    r = run(link);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /symlink/);
+
+    assert.ok(!existsSync(marker), "pg_dump must not run against an unsafe dir");
+    assert.deepEqual(readdirSync(bdir).sort(), old, "nothing written, nothing pruned");
+
+    r = run(bdir); // sanity: the same dir at 0700 works
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(existsSync(marker));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
