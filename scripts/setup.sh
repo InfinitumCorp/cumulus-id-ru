@@ -56,9 +56,6 @@ if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/m
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
   sudo rm -f "$REL.partial"
 fi
-# Remember what was current: the health check after the restart rolls back to it.
-PREV=$(sudo readlink /opt/cumulus-id/current || true)
-sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
@@ -286,6 +283,28 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
+# Remember what was current: the health check after the restart rolls back to it.
+PREV=$(sudo readlink /opt/cumulus-id/current || true)
+# A new release may change the database, and a rollback restores only the code. So before a different
+# release becomes current: take a sealed backup, and keep a copy in a directory the nightly prune does
+# not touch (same file name, so `open` still works). A retry never overwrites the first copy.
+PREDEPLOY=
+if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then
+  PREDEPLOY=/var/lib/cumulus-id/backups/predeploy-$SHA
+  { sudo systemctl start cumulus-id-backup && sudo -u cumulusid sh -c '
+      set -eu; umask 077
+      newest=$(ls /var/lib/cumulus-id/backups/cumulus_id-????????.dump.inf5 | tail -n 1)
+      [ -n "$newest" ]
+      copy=$1/${newest##*/}
+      mkdir -p "$1"
+      [ -s "$copy" ] || { cp "$newest" "$copy.tmp"; mv "$copy.tmp" "$copy"; }
+    ' sh "$PREDEPLOY"; } || {
+    echo "[cumulus-id] FAILED: no backup of the database before the deploy, so $SHA was not switched in. See: journalctl -u cumulus-id-backup" >&2
+    exit 1
+  }
+  log "database backup from before this deploy: $PREDEPLOY"
+fi
+sudo ln -sfn "$REL" /opt/cumulus-id/current
 # A deploy whose service does not answer must fail here, not just print the status and carry on.
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$PORT$1" || true; }
 healthy() {
@@ -305,6 +324,7 @@ if ! healthy; then
   # Only the code goes back: the unit files, the env file and the database stay as they are now.
   if [ -n "$PREV" ] && [ "$PREV" != "$REL" ] && sudo test -f "$PREV/apps/spectre/src/server/main.ts"; then
     echo "[cumulus-id] rolling back to $PREV" >&2
+    echo "[cumulus-id] the database is not rolled back; its backup from before this deploy is in $PREDEPLOY" >&2
     sudo ln -sfn "$PREV" /opt/cumulus-id/current
     # A crash loop can hit systemd's start limit, which would refuse this restart.
     sudo systemctl reset-failed cumulus-id || true

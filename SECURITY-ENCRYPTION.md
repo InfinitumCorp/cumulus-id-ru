@@ -85,6 +85,11 @@ open_backup | { pg_restore --list; cat >/dev/null; }                            
 open_backup | sudo -u cumulusid pg_restore -h /var/run/postgresql -d cumulus_id --clean
 ```
 
+Before a deploy switches releases, `setup.sh` copies a fresh backup to
+`backups/predeploy-<sha>/`. It restores with the same commands (set `F` to that file; keep the
+file name, it is bound into the envelope). The nightly prune does not touch these copies, so they
+keep account data, including accounts deleted since, until you remove them by hand.
+
 `open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it.
 `INF512_SRC_SHA` in `scripts/setup.sh` pins the commit the server downloads the sealer from;
 `test/sealer-pin.test.mjs` fails if the sealer at that commit differs from the working tree, so

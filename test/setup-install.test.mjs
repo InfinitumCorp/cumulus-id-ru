@@ -33,7 +33,7 @@ esac
 `,
 };
 
-const RELEASE = SETUP.match(/^REL=[\s\S]*?(?=^# Remember what was current)/m)?.[0];
+const RELEASE = SETUP.match(/^REL=[\s\S]*?(?=^log "code )/m)?.[0];
 const SEALER = SETUP.match(/^INF512_REL=[\s\S]*?(?=^sudo ln -sfn "\$INF512_REL")/m)?.[0];
 
 const FILES = [
