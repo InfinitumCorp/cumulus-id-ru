@@ -8,7 +8,8 @@ set -euo pipefail
 SHA=2d96081798f33277ac7df1e3ca88f32a57b8c1d7
 HOST=ru-id.cumuluscloud.app
 MYIP=${MYIP:-46.21.246.216}
-NODE_VERSION=v24.11.0
+# Keep on the newest Node 24 security release ("security": true in https://nodejs.org/dist/index.json).
+NODE_VERSION=v24.24.0
 PNPM_VERSION=10.28.0
 PORT=3000
 log() { echo "[cumulus-id] $*"; }
@@ -19,12 +20,19 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nginx certbot xz-utils postgresql >/dev/null
 
 # Node (official build, checksum-verified)
-if [ "$(/usr/local/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
+# The marker stays until the unpack has finished, so one that died halfway (node new, npm missing) is redone.
+NODE_PARTIAL=/usr/local/lib/cumulus-id-node.partial
+if sudo test -f "$NODE_PARTIAL" || [ "$(/usr/local/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
   f="node-$NODE_VERSION-linux-x64.tar.xz"
   curl -fsSL -o "$TMP/$f" "https://nodejs.org/dist/$NODE_VERSION/$f"
   curl -fsSL -o "$TMP/SHASUMS256.txt" "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"
   (cd "$TMP" && grep " $f\$" SHASUMS256.txt | sha256sum -c - >/dev/null)
+  # tar only adds and replaces, so the parts Node bundles are removed first: files left over from the
+  # older version would mix into the new npm, which installs the release below.
+  sudo touch "$NODE_PARTIAL"
+  sudo rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/include/node
   sudo tar -xJf "$TMP/$f" -C /usr/local --strip-components=1 --no-same-owner
+  sudo rm -f "$NODE_PARTIAL"
 fi
 log "node $(/usr/local/bin/node -v)"
 
@@ -58,6 +66,21 @@ if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/m
   sudo rm -f "$REL.partial"
 fi
 log "code $SHA"
+
+# No analytics on the Russia server: a release whose code loads or contacts Amplitude (hosted in the
+# US) is refused. Checked on every run, before anything from the release is used or switched in.
+# (infinitum-nexus main had it on the sign-in pages in December 2026.) node_modules is not searched.
+ANALYTICS='@amplitude/|amplitude\.com|amplitude[.-](vendor|boot|min)|initInfinitumAmplitude'
+SCAN=("$REL/apps/spectre")
+if sudo test -d "$REL/packages"; then SCAN+=("$REL/packages"); fi
+found=0
+hits=$(sudo grep -rliE --exclude-dir=node_modules "$ANALYTICS" "${SCAN[@]}") || found=$?
+# grep: 0 = matched, 1 = no match, anything else = the search itself failed.
+if [ "$found" != 1 ]; then
+  echo "[cumulus-id] FAILED: $SHA was not switched in: it ships Amplitude analytics, or could not be checked for it. Nothing may leave Russia." >&2
+  printf '%s\n' "$hits" >&2
+  exit 1
+fi
 
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
 # An empty file holds no key (a generation that died), so it is made again instead of kept.
@@ -129,6 +152,52 @@ fi
 sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
 log "inf512 backup sealer $INF512_SRC_SHA"
 
+# The app calls listen() with a port and no host, which listens on every interface: unless a cloud
+# firewall blocks it, port $PORT then answers the internet over plain HTTP, past nginx's TLS and rate
+# limits. This preload gives such a call the loopback address, where nginx and the health check connect.
+# It restricts only listening, so the app's outgoing connections are unaffected.
+LOOPBACK=/opt/cumulus-id/loopback.cjs
+sudo tee $LOOPBACK >/dev/null <<'JS'
+// Written by scripts/setup.sh: a listen() that names no host binds to 127.0.0.1 only.
+const net = require("node:net");
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+  const [first, host] = args;
+  if (typeof first === "number" && (host === undefined || typeof host === "function")) {
+    args.splice(1, host === undefined ? 1 : 0, "127.0.0.1");
+  } else if (first && typeof first === "object" && first.port !== undefined && !first.host) {
+    args[0] = { ...first, host: "127.0.0.1" };
+  }
+  return listen.apply(this, args);
+};
+JS
+sudo chmod 644 $LOOPBACK
+
+# The pinned app parses the request target outside any try and does not await its handler, so one
+# unauthenticated "GET //" is an unhandled rejection that stops the process, and it can be repeated
+# to keep sign-in down. This preload runs the same parse first and answers 400 when it throws.
+# (infinitum-nexus main handles this; remove the preload once SHA includes that.)
+GUARD=/opt/cumulus-id/request-guard.cjs
+sudo tee $GUARD >/dev/null <<'JS'
+// Written by scripts/setup.sh: a request target the app cannot parse is answered 400 before it.
+const http = require("node:http");
+const emit = http.Server.prototype.emit;
+http.Server.prototype.emit = function (event, ...args) {
+  if (event === "request") {
+    const [req, res] = args;
+    try {
+      new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end('{"error":"Bad request"}');
+      return true;
+    }
+  }
+  return emit.call(this, event, ...args);
+};
+JS
+sudo chmod 644 $GUARD
+
 # All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
 # No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
 # copy and remove the keys as root, are not restricted by these settings.
@@ -146,7 +215,7 @@ Group=cumulusid
 WorkingDirectory=/opt/cumulus-id/current/apps/spectre
 EnvironmentFile=/etc/cumulus-id/env
 ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/oidc-signing-key.jwk /run/cumulus-id-key.jwk'
-ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node src/server/main.ts'
+ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node --require $LOOPBACK --require $GUARD src/server/main.ts'
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

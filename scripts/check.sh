@@ -17,6 +17,12 @@ if [ "$issuer" = "$BASE/realms/cumulus" ]; then echo "ok   issuer is $issuer"; e
 to=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 "${BASE/https:/http:}/")
 if [ "$to" = "$BASE/" ]; then echo "ok   redirect target $to"; else echo "FAIL redirect target: '$to', want $BASE/"; fail=1; fi
 
+# The app's own port must not answer from outside: it speaks plain HTTP and skips nginx's rate limits.
+host=${BASE#*://}
+host=${host%%[/:]*}
+got=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$host:3000/")
+if [ "$got" = 000 ]; then echo "ok   app port 3000 does not answer"; else echo "FAIL app port 3000 answers ($got): it must listen on 127.0.0.1 only"; fail=1; fi
+
 # The certificate actually served must have time left. Certbot renews well before 14 days remain, so
 # less than that means renewal (or the nginx reload after it) has stopped working.
 # %{certs} lists the server's chain; openssl reads the first certificate, which is the site's own.
@@ -32,8 +38,6 @@ else
 fi
 
 # Response headers of the home page: HSTS and every cookie it sets. Cookie values are never printed.
-host=${BASE#*://}
-host=${host%%[/:]*}
 if ! headers=$(curl -s -D - -o /dev/null --max-time 20 "$BASE/" | tr -d '\r'); then
   echo "FAIL response headers: no response from $BASE/"
   exit 1
