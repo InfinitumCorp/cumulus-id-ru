@@ -23,7 +23,7 @@ for url; do :; done
 case "$*" in
   *'%{certs}'*) printf '%s' "$STUB_CERTS" ;;
   *'%{redirect_url}'*) printf '%s' "$STUB_REDIRECT" ;;
-  *'%{http_code}'*) case "$url" in http://*) printf 301 ;; *) printf 200 ;; esac ;;
+  *'%{http_code}'*) case "$url" in *:3000/) printf '%s' "$STUB_APP_PORT" ;; http://*) printf 301 ;; *) printf 200 ;; esac ;;
   *'-D -'*) printf '%s' "$STUB_HEADERS"; exit "$STUB_HEADERS_EXIT" ;;
   *) printf '{"issuer":"${BASE}/realms/cumulus"}' ;;
 esac
@@ -42,7 +42,7 @@ function certs(days) {
 }
 const FRESH = skip ? "" : certs(60);
 
-function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH } = {}) {
+function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH, appPort = "000" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cid-check-"));
   try {
     writeFileSync(join(dir, "curl"), STUB);
@@ -55,6 +55,7 @@ function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, s
         BASE,
         STUB_REDIRECT: redirect,
         STUB_CERTS: served,
+        STUB_APP_PORT: appPort,
         STUB_HEADERS: ["HTTP/2 200", ...headers, "", ""].join("\r\n"),
         STUB_HEADERS_EXIT: String(headersExit),
       },
@@ -121,4 +122,11 @@ test("check.sh fails when the served certificate is close to expiry or cannot be
   const none = run({ served: "" });
   assert.equal(none.code, 1, none.out);
   assert.match(none.out, /FAIL certificate: none read/);
+});
+
+test("check.sh fails when the app's own port answers from outside", { skip }, () => {
+  const r = run({ appPort: "200" });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^FAIL app port 3000 answers \(200\)/m);
+  assert.match(run().out, /^ok   app port 3000 does not answer$/m);
 });

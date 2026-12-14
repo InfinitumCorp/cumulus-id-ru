@@ -137,6 +137,27 @@ fi
 sudo ln -sfn "$INF512_REL" /opt/cumulus-id/inf512/current
 log "inf512 backup sealer $INF512_SRC_SHA"
 
+# The app calls listen() with a port and no host, which listens on every interface: unless a cloud
+# firewall blocks it, port $PORT then answers the internet over plain HTTP, past nginx's TLS and rate
+# limits. This preload gives such a call the loopback address, where nginx and the health check connect.
+# It restricts only listening, so the app's outgoing connections are unaffected.
+LOOPBACK=/opt/cumulus-id/loopback.cjs
+sudo tee $LOOPBACK >/dev/null <<'JS'
+// Written by scripts/setup.sh: a listen() that names no host binds to 127.0.0.1 only.
+const net = require("node:net");
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function (...args) {
+  const [first, host] = args;
+  if (typeof first === "number" && (host === undefined || typeof host === "function")) {
+    args.splice(1, host === undefined ? 1 : 0, "127.0.0.1");
+  } else if (first && typeof first === "object" && first.port !== undefined && !first.host) {
+    args[0] = { ...first, host: "127.0.0.1" };
+  }
+  return listen.apply(this, args);
+};
+JS
+sudo chmod 644 $LOOPBACK
+
 # All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
 # No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
 # copy and remove the keys as root, are not restricted by these settings.
@@ -154,7 +175,7 @@ Group=cumulusid
 WorkingDirectory=/opt/cumulus-id/current/apps/spectre
 EnvironmentFile=/etc/cumulus-id/env
 ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/oidc-signing-key.jwk /run/cumulus-id-key.jwk'
-ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node src/server/main.ts'
+ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node --require $LOOPBACK src/server/main.ts'
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
