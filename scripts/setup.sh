@@ -398,4 +398,56 @@ sudo ln -sf /etc/nginx/sites-available/cumulus-id-russia /etc/nginx/sites-enable
 sudo nginx -t -q && sudo systemctl reload nginx
 echo -e '#!/bin/sh\nsystemctl reload nginx' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh >/dev/null
 sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+# certbot renews on its own timer; if that stops (or nginx keeps the old certificate) nothing reports
+# it. So check the certificate nginx actually serves, once a day: this unit fails (systemctl --failed,
+# journal) when it has under 14 days left, is not trusted or names another host, or nothing answers.
+# It connects to this server only, as a throwaway user with no access to the keys or the data.
+sudo tee /etc/systemd/system/cumulus-id-cert-check.service >/dev/null <<EOF
+[Unit]
+Description=Cumulus://ID (Russia) check that the served TLS certificate is not about to expire
+After=nginx.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+DynamicUser=true
+ExecStart=/bin/bash -c 'set -o pipefail; openssl s_client -connect 127.0.0.1:443 -servername $HOST -verify_hostname $HOST -verify_return_error </dev/null | openssl x509 -noout -checkend 1209600'
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+EOF
+sudo tee /etc/systemd/system/cumulus-id-cert-check.timer >/dev/null <<'UNIT'
+[Unit]
+Description=Daily Cumulus://ID (Russia) TLS certificate check
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now cumulus-id-cert-check.timer >/dev/null 2>&1
 log "cert: $(sudo openssl x509 -in /etc/letsencrypt/live/$HOST/fullchain.pem -noout -enddate)"

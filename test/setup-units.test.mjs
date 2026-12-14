@@ -85,6 +85,7 @@ for (const [unit, families] of [
   ["cumulus-id.service", "AF_UNIX AF_INET AF_INET6 AF_NETLINK"],
   ["cumulus-id-backup.service", "AF_UNIX"],
   ["cumulus-id-backup-check.service", "AF_UNIX"],
+  ["cumulus-id-cert-check.service", "AF_UNIX AF_INET AF_INET6"],
 ]) {
   test(`${unit}: no capabilities, devices or kernel access; syscall allow-list`, () => {
     const d = serviceDirectives(heredocFor(`/etc/systemd/system/${unit}`));
