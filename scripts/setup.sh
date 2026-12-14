@@ -181,7 +181,7 @@ EOF
 # The dump is sealed with inf512-v1 (AES-256-XTS + HMAC-SHA-512, 512-bit key material) before it is
 # written, so the snapshots carry ciphertext only. Pre-existing plaintext dumps from older runs are
 # sealed in place by the same job and their plaintext originals removed.
-# Restoring: see "Restoring a backup" in SECURITY-ENCRYPTION.md.
+# Restoring: scripts/restore.sh (see "Restoring a backup" in SECURITY-ENCRYPTION.md).
 sudo install -d -o cumulusid -g cumulusid -m 0700 /var/lib/cumulus-id/backups
 sudo tee /etc/systemd/system/cumulus-id-backup.service >/dev/null <<'UNIT'
 [Unit]
