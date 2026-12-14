@@ -8,7 +8,8 @@ set -euo pipefail
 SHA=2d96081798f33277ac7df1e3ca88f32a57b8c1d7
 HOST=ru-id.cumuluscloud.app
 MYIP=${MYIP:-46.21.246.216}
-NODE_VERSION=v24.11.0
+# Keep on the newest Node 24 security release ("security": true in https://nodejs.org/dist/index.json).
+NODE_VERSION=v24.24.0
 PNPM_VERSION=10.28.0
 PORT=3000
 log() { echo "[cumulus-id] $*"; }
@@ -19,12 +20,19 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nginx certbot xz-utils postgresql >/dev/null
 
 # Node (official build, checksum-verified)
-if [ "$(/usr/local/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
+# The marker stays until the unpack has finished, so one that died halfway (node new, npm missing) is redone.
+NODE_PARTIAL=/usr/local/lib/cumulus-id-node.partial
+if sudo test -f "$NODE_PARTIAL" || [ "$(/usr/local/bin/node -v 2>/dev/null || true)" != "$NODE_VERSION" ]; then
   f="node-$NODE_VERSION-linux-x64.tar.xz"
   curl -fsSL -o "$TMP/$f" "https://nodejs.org/dist/$NODE_VERSION/$f"
   curl -fsSL -o "$TMP/SHASUMS256.txt" "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt"
   (cd "$TMP" && grep " $f\$" SHASUMS256.txt | sha256sum -c - >/dev/null)
+  # tar only adds and replaces, so the parts Node bundles are removed first: files left over from the
+  # older version would mix into the new npm, which installs the release below.
+  sudo touch "$NODE_PARTIAL"
+  sudo rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/include/node
   sudo tar -xJf "$TMP/$f" -C /usr/local --strip-components=1 --no-same-owner
+  sudo rm -f "$NODE_PARTIAL"
 fi
 log "node $(/usr/local/bin/node -v)"
 

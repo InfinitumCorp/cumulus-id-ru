@@ -4,6 +4,7 @@ Cumulus://ID for Russian accounts, at **https://ru-id.cumuluscloud.app**, on the
 
 - A separate issuer: Russian accounts, passkeys and sessions are stored only on this server. Its sessions are scoped to `ru-id.cumuluscloud.app`, so they never mix with `id.cumuluscloud.app`.
 - Runs `apps/spectre` from [InfinitumCorp/infinitum-nexus](https://github.com/InfinitumCorp/infinitum-nexus) at a pinned commit (`SHA` in `scripts/setup.sh`), on Node, behind nginx with Let's Encrypt.
+- Node is the official build at the version pinned in `setup.sh` (`NODE_VERSION`), checksum-verified. Keep it on the newest Node 24 security release. Changing it replaces the bundled npm, corepack and headers under `/usr/local` (other global packages stay), and the service picks it up at the restart. A rollback restores the release code, not Node; to go back, set the old `NODE_VERSION` and run again.
 - Nothing leaves Russia: no Claude, no social sign-in, no outside mail or SMS providers. `setup.sh` refuses to run if any of their keys are set.
 - The OpenID Connect signing key is generated on the server (`/etc/cumulus-id/oidc-signing-key.jwk`, root-only). It is never printed, copied or committed.
 - An empty signing key or backup master key file (a generation that died) is generated again, and `setup.sh` exits 1 if that fails. It makes no new master key while sealed backups exist: restore the key, or move those backups elsewhere.
