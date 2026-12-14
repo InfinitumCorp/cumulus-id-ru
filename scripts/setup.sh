@@ -345,18 +345,36 @@ fi
 log "storage: $(sudo journalctl -u cumulus-id -n 50 --no-pager -o cat | grep -o 'Cumulus://ID: [^)]*' | tail -1)"
 log "accounts in Postgres: $(sudo -u postgres psql -qtAc 'SELECT count(*) FROM cid_accounts' cumulus_id 2>/dev/null || echo '?')"
 
-# HTTP: ACME challenges only, everything else to HTTPS
-sudo tee /etc/nginx/sites-available/default >/dev/null <<EOF
+# Writes one nginx site (config on stdin), enables it and reloads. If nginx rejects the result, the
+# previous file and link are put back, so a later restart or reboot still starts nginx, and the run
+# fails. (`nginx -t && reload` would not: set -e ignores a failure on the left of &&.)
+install_site() {
+  local file=/etc/nginx/sites-available/$1 link=/etc/nginx/sites-enabled/$1 had_file='' had_link=''
+  if sudo test -f "$file"; then sudo cp -p "$file" "$TMP/$1.old"; had_file=1; fi
+  if sudo test -L "$link"; then had_link=1; fi
+  sudo tee "$file" >/dev/null
+  sudo ln -sf "$file" "$link"
+  if ! sudo nginx -t -q; then
+    if [ -n "$had_file" ]; then sudo cp -p "$TMP/$1.old" "$file"; else sudo rm -f "$file"; fi
+    [ -n "$had_link" ] || sudo rm -f "$link"
+    echo "[cumulus-id] FAILED: nginx rejects the new $1 site; the previous config is back in place" >&2
+    exit 1
+  fi
+  sudo systemctl reload nginx
+}
+
+# HTTP: ACME challenges only, everything else to HTTPS. The redirect names this host rather than
+# repeating the request's Host header, which the client chooses.
+install_site default <<EOF
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
     server_tokens off;
     location /.well-known/acme-challenge/ { root /var/www/acme; }
-    location / { return 301 https://\$host\$request_uri; }
+    location / { return 301 https://$HOST\$request_uri; }
 }
 EOF
-sudo nginx -t -q && sudo systemctl reload nginx
 
 resolves() {
   for _ in 1 2 3 4 5; do
@@ -372,7 +390,7 @@ fi
 if ! sudo test -f /etc/letsencrypt/live/$HOST/fullchain.pem; then
   sudo certbot certonly --webroot -w /var/www/acme -d $HOST --non-interactive --agree-tos --register-unsafely-without-email --quiet
 fi
-sudo tee /etc/nginx/sites-available/cumulus-id-russia >/dev/null <<EOF
+install_site cumulus-id-russia <<EOF
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
@@ -394,8 +412,6 @@ server {
     }
 }
 EOF
-sudo ln -sf /etc/nginx/sites-available/cumulus-id-russia /etc/nginx/sites-enabled/cumulus-id-russia
-sudo nginx -t -q && sudo systemctl reload nginx
 echo -e '#!/bin/sh\nsystemctl reload nginx' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh >/dev/null
 sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 # certbot renews on its own timer; if that stops (or nginx keeps the old certificate) nothing reports
