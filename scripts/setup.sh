@@ -390,7 +390,19 @@ fi
 if ! sudo test -f /etc/letsencrypt/live/$HOST/fullchain.pem; then
   sudo certbot certonly --webroot -w /var/www/acme -d $HOST --non-interactive --agree-tos --register-unsafely-without-email --quiet
 fi
+# The first server below takes every HTTPS connection that asks for another name, or none (the bare
+# IP): no certificate is shown and nothing reaches the app, which is passed the client's Host. nginx
+# takes the handshake's protocol versions from this default server, so they are set in both.
 install_site cumulus-id-russia <<EOF
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    server_tokens off;
+    ssl_reject_handshake on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 444;
+}
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;

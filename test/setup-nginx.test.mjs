@@ -1,17 +1,22 @@
 // The nginx part of scripts/setup.sh: run install_site and the site configs it writes, with nginx,
-// systemctl and sudo stubbed and /etc/nginx moved into a temp dir.
+// systemctl and sudo stubbed and /etc/nginx moved into a temp dir. The last test serves the HTTPS
+// site with a real nginx when one is present (NGINX_BIN, else /usr/sbin/nginx), and is skipped if not.
 //
 // Run: node --test test/*.test.mjs
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { request } from "node:https";
+import { connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SETUP = readFileSync(new URL("../scripts/setup.sh", import.meta.url), "utf8");
 const HOST = "ru-id.cumuluscloud.app";
+const NGINX = process.env.NGINX_BIN || "/usr/sbin/nginx";
 const INSTALL_SITE = SETUP.match(/^install_site\(\) \{\n[\s\S]*?^\}$/m)?.[0];
 const site = (name) => SETUP.match(new RegExp(`^install_site ${name} <<EOF\\n[\\s\\S]*?^EOF$`, "m"))?.[0];
 
@@ -88,3 +93,74 @@ test("nginx sites: a rejected first install leaves no file or link behind", (t) 
   assert.equal(r.linked("cumulus-id-russia"), null);
   assert.ok(r.file("default"), "the site accepted before it stays");
 });
+
+const listening = (server) => new Promise((ready) => server.listen(0, "127.0.0.1", () => ready(server.address().port)));
+
+/** Status of GET / over TLS, or "refused" when no response comes back. `sni: ""` sends no name. */
+function get(port, { sni, host, ca }) {
+  return new Promise((done) => {
+    const req = request({ host: "127.0.0.1", port, path: "/", servername: sni, headers: { host }, agent: false,
+      ca, rejectUnauthorized: Boolean(ca), timeout: 10_000 }, (res) => { res.resume(); done(res.statusCode); });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => done("refused"));
+    req.end();
+  });
+}
+
+test("nginx sites: over HTTPS only this host's name reaches the app (real nginx)",
+  { skip: existsSync(NGINX) ? false : `no nginx at ${NGINX}` }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "setup-nginx-real-"));
+    let nginx;
+    t.after(async () => {
+      if (nginx && nginx.exitCode === null) {
+        const exited = new Promise((done) => nginx.once("exit", done));
+        nginx.kill("SIGTERM");
+        await exited;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const key = join(dir, "key.pem");
+    const cert = join(dir, "cert.pem");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+      "-days", "30", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`], { stdio: "ignore" });
+
+    const seen = [];
+    const app = createServer((req, res) => { seen.push(req.headers.host); res.end("ok"); });
+    const appPort = await listening(app);
+    t.after(() => app.close());
+    const probe = createTcpServer();
+    const port = await listening(probe);
+    await new Promise((done) => probe.close(done));
+
+    const config = run(t).file("cumulus-id-russia")
+      .replace(/^\s*listen \[::\]:443.*$/gm, "")
+      .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
+      .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
+      .replace(`/etc/letsencrypt/live/${HOST}/privkey.pem`, key)
+      .replace("127.0.0.1:3000", `127.0.0.1:${appPort}`);
+    const temp = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"]
+      .map((name) => `${name}_temp_path ${join(dir, name)};`).join("\n");
+    const main = join(dir, "nginx.conf");
+    // ssl_protocols as in Ubuntu's nginx.conf, which the site configs have to override.
+    writeFileSync(main, `daemon off;\npid ${join(dir, "nginx.pid")};\nevents {}\nhttp {\naccess_log off;\n${temp}\n` +
+      `ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;\n${config}\n}\n`);
+    nginx = spawn(NGINX, ["-p", dir, "-c", main, "-e", "stderr"], { stdio: ["ignore", "ignore", "pipe"] });
+    let errors = "";
+    nginx.stderr.on("data", (chunk) => { errors += chunk; });
+    const open = () => new Promise((done) => {
+      const socket = connect(port, "127.0.0.1", () => { socket.end(); done(true); });
+      socket.on("error", () => done(false));
+    });
+    for (let i = 0; i < 100 && nginx.exitCode === null && !(await open()); i++) {
+      await new Promise((done) => setTimeout(done, 50));
+    }
+
+    const ca = readFileSync(cert);
+    assert.equal(await get(port, { sni: HOST, host: HOST, ca }), 200, errors);
+    assert.deepEqual(seen, [HOST]);
+    for (const sni of ["evil.example.test", ""]) {
+      assert.equal(await get(port, { sni, host: HOST }), "refused", `SNI "${sni}" must not complete a handshake`);
+    }
+    assert.equal(await get(port, { sni: HOST, host: "evil.example.test", ca }), "refused");
+    assert.deepEqual(seen, [HOST], "no refused request reached the app");
+  });
