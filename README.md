@@ -37,7 +37,7 @@ Not to be confused with `ru.id.cumuluscloud.app`, which is a mirror that forward
 ## Still to do
 
 - Clients come from `packages/cid/src/id-clients.ts` in infinitum-nexus (shared with id.cumuluscloud.app). The pinned `SHA` already has Fabric Russia's origin.
-- **Do not bump `SHA` to current infinitum-nexus `main` as is** (checked at `a6df5dc`, 2026-12-14): its pages load Amplitude analytics and the CSP lets the browser send to `api2.amplitude.com`, which breaks "nothing leaves Russia". infinitum-nexus needs a way to turn analytics off first. `main` does fix the `GET //` crash and a bad-cookie 500.
+- **Do not bump `SHA` to current infinitum-nexus `main` as is** (checked at `a6df5dc`, 2026-12-14): its pages load Amplitude analytics and the CSP lets the browser send to `api2.amplitude.com`, which breaks "nothing leaves Russia". infinitum-nexus needs a way to turn analytics off first. `setup.sh` enforces this: it exits 1, before anything from the release is used or switched in, if `apps/spectre` or `packages` (not `node_modules`) loads or contacts Amplitude, or cannot be searched. It only knows Amplitude, so review any other new outside service before a bump. `main` does fix the `GET //` crash and a bad-cookie 500.
 - Point each Russian copy at this issuer (needs SSH to its Yandex server):
   - Fabric Russia: `issuer: "https://ru-id.cumuluscloud.app/realms/cumulus"` in `/opt/fabric/data/homeserver.yaml` (InfinitumCorp/fabric-ru `server/homeserver.cumulus-id.yaml`), restart Synapse.
   - Conjure Russia: `CID_ISSUER=https://ru-id.cumuluscloud.app` in `/etc/conjure/env`, restart.

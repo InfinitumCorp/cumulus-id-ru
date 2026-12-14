@@ -67,6 +67,21 @@ if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/m
 fi
 log "code $SHA"
 
+# No analytics on the Russia server: a release whose code loads or contacts Amplitude (hosted in the
+# US) is refused. Checked on every run, before anything from the release is used or switched in.
+# (infinitum-nexus main had it on the sign-in pages in December 2026.) node_modules is not searched.
+ANALYTICS='@amplitude/|amplitude\.com|amplitude[.-](vendor|boot|min)|initInfinitumAmplitude'
+SCAN=("$REL/apps/spectre")
+if sudo test -d "$REL/packages"; then SCAN+=("$REL/packages"); fi
+found=0
+hits=$(sudo grep -rliE --exclude-dir=node_modules "$ANALYTICS" "${SCAN[@]}") || found=$?
+# grep: 0 = matched, 1 = no match, anything else = the search itself failed.
+if [ "$found" != 1 ]; then
+  echo "[cumulus-id] FAILED: $SHA was not switched in: it ships Amplitude analytics, or could not be checked for it. Nothing may leave Russia." >&2
+  printf '%s\n' "$hits" >&2
+  exit 1
+fi
+
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
 # An empty file holds no key (a generation that died), so it is made again instead of kept.
 if ! sudo test -s /etc/cumulus-id/oidc-signing-key.jwk; then
