@@ -393,7 +393,23 @@ fi
 # The first server below takes every HTTPS connection that asks for another name, or none (the bare
 # IP): no certificate is shown and nothing reaches the app, which is passed the client's Host. nginx
 # takes the handshake's protocol versions from this default server, so they are set in both.
+# Sign-up, sign-in and MFA POSTs are limited per client address: the app counts no attempts, and a
+# wrong MFA code leaves its challenge open for more guesses until it expires. The match is on the
+# request line as sent, not nginx's \$uri: nginx and the app tidy paths differently (backslashes,
+# encoded slashes, //), and a spelling the app routes must not slip past. Other requests, OpenID
+# Connect tokens included, have an empty key and are not limited. Many users can share one address
+# (mobile carriers), so sign-in allows a burst.
 install_site cumulus-id-russia <<EOF
+map "\$request_method \$request_uri" \$cid_auth_key {
+    default "";
+    "~^POST [^?]*(signup|signin)" \$binary_remote_addr;
+}
+map "\$request_method \$request_uri" \$cid_mfa_key {
+    default "";
+    "~^POST [^?]*mfa" \$binary_remote_addr;
+}
+limit_req_zone \$cid_auth_key zone=cid_auth:10m rate=1r/s;
+limit_req_zone \$cid_mfa_key zone=cid_mfa:10m rate=10r/m;
 server {
     listen 443 ssl default_server;
     listen [::]:443 ssl default_server;
@@ -414,6 +430,14 @@ server {
     add_header Strict-Transport-Security "max-age=31536000" always;
     client_max_body_size 20M;
     gzip on;
+    limit_req zone=cid_auth burst=30 nodelay;
+    limit_req zone=cid_mfa burst=10 nodelay;
+    limit_req_status 429;
+    error_page 429 @too_many;
+    location @too_many {
+        default_type application/json;
+        return 429 '{"error":"Too many attempts. Please try again in a minute.","code":"rate_limited"}';
+    }
     location / {
         proxy_pass http://127.0.0.1:$PORT;
         proxy_http_version 1.1;

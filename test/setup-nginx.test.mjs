@@ -107,56 +107,61 @@ function get(port, { sni, host, ca }) {
   });
 }
 
-test("nginx sites: over HTTPS only this host's name reaches the app (real nginx)",
-  { skip: existsSync(NGINX) ? false : `no nginx at ${NGINX}` }, async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), "setup-nginx-real-"));
-    let nginx;
-    t.after(async () => {
-      if (nginx && nginx.exitCode === null) {
-        const exited = new Promise((done) => nginx.once("exit", done));
-        nginx.kill("SIGTERM");
-        await exited;
-      }
-      rmSync(dir, { recursive: true, force: true });
-    });
-    const key = join(dir, "key.pem");
-    const cert = join(dir, "cert.pem");
-    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
-      "-days", "30", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`], { stdio: "ignore" });
-
-    const seen = [];
-    const app = createServer((req, res) => { seen.push(req.headers.host); res.end("ok"); });
-    const appPort = await listening(app);
-    t.after(() => app.close());
-    const probe = createTcpServer();
-    const port = await listening(probe);
-    await new Promise((done) => probe.close(done));
-
-    const config = run(t).file("cumulus-id-russia")
-      .replace(/^\s*listen \[::\]:443.*$/gm, "")
-      .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
-      .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
-      .replace(`/etc/letsencrypt/live/${HOST}/privkey.pem`, key)
-      .replace("127.0.0.1:3000", `127.0.0.1:${appPort}`);
-    const temp = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"]
-      .map((name) => `${name}_temp_path ${join(dir, name)};`).join("\n");
-    const main = join(dir, "nginx.conf");
-    // ssl_protocols as in Ubuntu's nginx.conf, which the site configs have to override.
-    writeFileSync(main, `daemon off;\npid ${join(dir, "nginx.pid")};\nevents {}\nhttp {\naccess_log off;\n${temp}\n` +
-      `ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;\n${config}\n}\n`);
-    nginx = spawn(NGINX, ["-p", dir, "-c", main, "-e", "stderr"], { stdio: ["ignore", "ignore", "pipe"] });
-    let errors = "";
-    nginx.stderr.on("data", (chunk) => { errors += chunk; });
-    const open = () => new Promise((done) => {
-      const socket = connect(port, "127.0.0.1", () => { socket.end(); done(true); });
-      socket.on("error", () => done(false));
-    });
-    for (let i = 0; i < 100 && nginx.exitCode === null && !(await open()); i++) {
-      await new Promise((done) => setTimeout(done, 50));
+/** Serves the HTTPS site setup.sh writes with a real nginx, in front of a stub app. */
+async function serve(t) {
+  const dir = mkdtempSync(join(tmpdir(), "setup-nginx-real-"));
+  let nginx;
+  t.after(async () => {
+    if (nginx && nginx.exitCode === null) {
+      const exited = new Promise((done) => nginx.once("exit", done));
+      nginx.kill("SIGTERM");
+      await exited;
     }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const key = join(dir, "key.pem");
+  const cert = join(dir, "cert.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+    "-days", "30", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`], { stdio: "ignore" });
 
-    const ca = readFileSync(cert);
-    assert.equal(await get(port, { sni: HOST, host: HOST, ca }), 200, errors);
+  const seen = [];
+  const app = createServer((req, res) => { seen.push(req.headers.host); res.end("ok"); });
+  const appPort = await listening(app);
+  t.after(() => app.close());
+  const probe = createTcpServer();
+  const port = await listening(probe);
+  await new Promise((done) => probe.close(done));
+
+  const config = run(t).file("cumulus-id-russia")
+    .replace(/^\s*listen \[::\]:443.*$/gm, "")
+    .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
+    .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
+    .replace(`/etc/letsencrypt/live/${HOST}/privkey.pem`, key)
+    .replace("127.0.0.1:3000", `127.0.0.1:${appPort}`);
+  const temp = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"]
+    .map((name) => `${name}_temp_path ${join(dir, name)};`).join("\n");
+  const main = join(dir, "nginx.conf");
+  // ssl_protocols as in Ubuntu's nginx.conf, which the site configs have to override.
+  writeFileSync(main, `daemon off;\npid ${join(dir, "nginx.pid")};\nevents {}\nhttp {\naccess_log off;\n${temp}\n` +
+    `ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;\n${config}\n}\n`);
+  nginx = spawn(NGINX, ["-p", dir, "-c", main, "-e", "stderr"], { stdio: ["ignore", "ignore", "pipe"] });
+  let errors = "";
+  nginx.stderr.on("data", (chunk) => { errors += chunk; });
+  const open = () => new Promise((done) => {
+    const socket = connect(port, "127.0.0.1", () => { socket.end(); done(true); });
+    socket.on("error", () => done(false));
+  });
+  for (let i = 0; i < 100 && nginx.exitCode === null && !(await open()); i++) {
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  return { port, ca: readFileSync(cert), seen, errors: () => errors };
+}
+
+const REAL = { skip: existsSync(NGINX) ? false : `no nginx at ${NGINX}` };
+
+test("nginx sites: over HTTPS only this host's name reaches the app (real nginx)", REAL, async (t) => {
+    const { port, ca, seen, errors } = await serve(t);
+        assert.equal(await get(port, { sni: HOST, host: HOST, ca }), 200, errors());
     assert.deepEqual(seen, [HOST]);
     for (const sni of ["evil.example.test", ""]) {
       assert.equal(await get(port, { sni, host: HOST }), "refused", `SNI "${sni}" must not complete a handshake`);
@@ -164,3 +169,65 @@ test("nginx sites: over HTTPS only this host's name reaches the app (real nginx)
     assert.equal(await get(port, { sni: HOST, host: "evil.example.test", ca }), "refused");
     assert.deepEqual(seen, [HOST], "no refused request reached the app");
   });
+
+/** One request with the path sent exactly as written. */
+function send(port, ca, method, path) {
+  return new Promise((done, fail) => {
+    const req = request({ host: "127.0.0.1", port, method, path, servername: HOST, headers: { host: HOST }, agent: false,
+      ca, timeout: 10_000 }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => done({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on("timeout", () => req.destroy(new Error("timed out")));
+    req.on("error", fail);
+    req.end();
+  });
+}
+
+async function statuses(port, ca, count, method, path) {
+  const got = [];
+  for (let i = 0; i < count; i++) got.push((await send(port, ca, method, path)).status);
+  return got;
+}
+
+test("nginx sites: sign-up and sign-in POSTs are rate limited, other requests are not (real nginx)", REAL, async (t) => {
+  const { port, ca, seen, errors } = await serve(t);
+  const got = await statuses(port, ca, 45, "POST", "/api/auth/signin");
+  assert.deepEqual(got.slice(0, 31), Array(31).fill(200), `the burst goes through ${errors()}`);
+  assert.ok(got.slice(31).filter((status) => status === 429).length >= 10, got.join(","));
+  const reached = seen.length;
+  let answered = 0;
+
+  // Spellings the app routes to sign-in or sign-up, whatever nginx makes of them.
+  for (const path of ["/api/auth/signup", "/api/auth/signin/finish", "/api/auth/signin?x=1", "/api\\auth\\signin",
+    "/zz%2Fyy/../api/auth/signin", "//x/api/auth/signin"]) {
+    // One token returns each second, so of two requests in a row at least one is refused.
+    const pair = await statuses(port, ca, 2, "POST", path);
+    assert.ok(pair.includes(429), `${path}: ${pair}`);
+    answered += pair.filter((status) => status === 200).length;
+  }
+  assert.equal(seen.length - reached, answered, "refused requests do not reach the app");
+
+  const refused = (await statuses(port, ca, 3, "POST", "/api/auth/signin")).includes(429);
+  assert.ok(refused);
+  let blocked;
+  for (let i = 0; i < 5 && blocked?.status !== 429; i++) blocked = await send(port, ca, "POST", "/api/auth/signin");
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.headers["content-type"], /^application\/json/);
+  assert.equal(JSON.parse(blocked.body).code, "rate_limited");
+  assert.equal(blocked.headers["strict-transport-security"], "max-age=31536000");
+
+  for (const [method, path] of [["GET", "/api/auth/signin"], ["GET", "/"], ["POST", "/realms/cumulus/protocol/openid-connect/token"],
+    ["POST", "/api/auth/signout"], ["POST", "/api/search?q=signin"]]) {
+    assert.deepEqual(await statuses(port, ca, 3, method, path), [200, 200, 200], `${method} ${path}`);
+  }
+});
+
+test("nginx sites: MFA codes get a tighter limit (real nginx)", REAL, async (t) => {
+  const { port, ca, errors } = await serve(t);
+  const got = await statuses(port, ca, 20, "POST", "/api/auth/mfa");
+  assert.deepEqual(got.slice(0, 11), Array(11).fill(200), errors());
+  assert.deepEqual(got.slice(11), Array(9).fill(429), got.join(","));
+  assert.equal((await send(port, ca, "POST", "/api/auth/signin")).status, 200, "sign-in has its own limit");
+});
