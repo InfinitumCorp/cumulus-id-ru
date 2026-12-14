@@ -13,6 +13,7 @@ PNPM_VERSION=10.28.0
 PORT=3000
 log() { echo "[cumulus-id] $*"; }
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y nginx certbot xz-utils postgresql >/dev/null
@@ -56,9 +57,6 @@ if sudo test -f "$REL.partial" || ! sudo test -f "$REL/apps/spectre/src/server/m
   sudo chown -R root:root "$REL"; sudo chmod -R a+rX "$REL"
   sudo rm -f "$REL.partial"
 fi
-# Remember what was current: the health check after the restart rolls back to it.
-PREV=$(sudo readlink /opt/cumulus-id/current || true)
-sudo ln -sfn "$REL" /opt/cumulus-id/current
 log "code $SHA"
 
 # OpenID Connect signing key: generated here once, root-only, never printed or copied off the server.
@@ -116,7 +114,7 @@ sudo chmod 600 /etc/cumulus-id/inf512-master-key
 
 # Backup sealer: this repo at a pinned commit (scripts/inf512-backup.mjs plus the
 # vendored third_party/inf512-v1 reference implementation it loads; see UPSTREAM.md).
-INF512_SRC_SHA=781b94375b5c09d6e1273ed02f3dc3cf0b3db120
+INF512_SRC_SHA=73ff1390ee990b506993ce12a0eaad55c155a2b0
 INF512_REL=/opt/cumulus-id/inf512/$INF512_SRC_SHA
 if sudo test -f "$INF512_REL.partial" || ! sudo test -f "$INF512_REL/scripts/inf512-backup.mjs"; then
   sudo mkdir -p /opt/cumulus-id/inf512
@@ -183,7 +181,7 @@ EOF
 # The dump is sealed with inf512-v1 (AES-256-XTS + HMAC-SHA-512, 512-bit key material) before it is
 # written, so the snapshots carry ciphertext only. Pre-existing plaintext dumps from older runs are
 # sealed in place by the same job and their plaintext originals removed.
-# Restoring: see "Restoring a backup" in SECURITY-ENCRYPTION.md.
+# Restoring: scripts/restore.sh (see "Restoring a backup" in SECURITY-ENCRYPTION.md).
 sudo install -d -o cumulusid -g cumulusid -m 0700 /var/lib/cumulus-id/backups
 sudo tee /etc/systemd/system/cumulus-id-backup.service >/dev/null <<'UNIT'
 [Unit]
@@ -286,6 +284,30 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-backup.timer >/dev/null 2>&1
 sudo systemctl enable --now cumulus-id-backup-check.timer >/dev/null 2>&1
 sudo systemctl enable cumulus-id >/dev/null 2>&1
+# Remember what was current: the health check after the restart rolls back to it.
+PREV=$(sudo readlink /opt/cumulus-id/current || true)
+# A new release may change the database, and a rollback restores only the code. So before a different
+# release becomes current: take a sealed backup, and keep a copy in a directory the nightly prune does
+# not touch (same file name, so `open` still works). A retry never overwrites the first copy.
+PREDEPLOY=
+if [ -n "$PREV" ] && [ "$PREV" != "$REL" ]; then
+  PREDEPLOY=/var/lib/cumulus-id/backups/predeploy-$SHA
+  { sudo systemctl start cumulus-id-backup && sudo -u cumulusid sh -c '
+      set -eu; umask 077
+      newest=$(ls /var/lib/cumulus-id/backups/cumulus_id-????????.dump.inf5 | tail -n 1)
+      [ -n "$newest" ]
+      copy=$1/${newest##*/}
+      mkdir -p "$1"
+      [ -s "$copy" ] || { cp "$newest" "$copy.tmp"; sync "$copy.tmp"; mv "$copy.tmp" "$copy"; }
+      # Flushed to disk before the switch: the file, its directory and the entry for that directory.
+      sync "$copy" "$1" "${1%/*}"
+    ' sh "$PREDEPLOY"; } || {
+    echo "[cumulus-id] FAILED: no backup of the database before the deploy, so $SHA was not switched in. See: journalctl -u cumulus-id-backup" >&2
+    exit 1
+  }
+  log "database backup from before this deploy: $PREDEPLOY"
+fi
+sudo ln -sfn "$REL" /opt/cumulus-id/current
 # A deploy whose service does not answer must fail here, not just print the status and carry on.
 http_code() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://127.0.0.1:$PORT$1" || true; }
 healthy() {
@@ -305,6 +327,7 @@ if ! healthy; then
   # Only the code goes back: the unit files, the env file and the database stay as they are now.
   if [ -n "$PREV" ] && [ "$PREV" != "$REL" ] && sudo test -f "$PREV/apps/spectre/src/server/main.ts"; then
     echo "[cumulus-id] rolling back to $PREV" >&2
+    echo "[cumulus-id] the database is not rolled back; its backup from before this deploy is in $PREDEPLOY" >&2
     sudo ln -sfn "$PREV" /opt/cumulus-id/current
     # A crash loop can hit systemd's start limit, which would refuse this restart.
     sudo systemctl reset-failed cumulus-id || true
@@ -322,18 +345,36 @@ fi
 log "storage: $(sudo journalctl -u cumulus-id -n 50 --no-pager -o cat | grep -o 'Cumulus://ID: [^)]*' | tail -1)"
 log "accounts in Postgres: $(sudo -u postgres psql -qtAc 'SELECT count(*) FROM cid_accounts' cumulus_id 2>/dev/null || echo '?')"
 
-# HTTP: ACME challenges only, everything else to HTTPS
-sudo tee /etc/nginx/sites-available/default >/dev/null <<EOF
+# Writes one nginx site (config on stdin), enables it and reloads. If nginx rejects the result, the
+# previous file and link are put back, so a later restart or reboot still starts nginx, and the run
+# fails. (`nginx -t && reload` would not: set -e ignores a failure on the left of &&.)
+install_site() {
+  local file=/etc/nginx/sites-available/$1 link=/etc/nginx/sites-enabled/$1 had_file='' had_link=''
+  if sudo test -f "$file"; then sudo cp -p "$file" "$TMP/$1.old"; had_file=1; fi
+  if sudo test -L "$link"; then had_link=1; fi
+  sudo tee "$file" >/dev/null
+  sudo ln -sf "$file" "$link"
+  if ! sudo nginx -t -q; then
+    if [ -n "$had_file" ]; then sudo cp -p "$TMP/$1.old" "$file"; else sudo rm -f "$file"; fi
+    [ -n "$had_link" ] || sudo rm -f "$link"
+    echo "[cumulus-id] FAILED: nginx rejects the new $1 site; the previous config is back in place" >&2
+    exit 1
+  fi
+  sudo systemctl reload nginx
+}
+
+# HTTP: ACME challenges only, everything else to HTTPS. The redirect names this host rather than
+# repeating the request's Host header, which the client chooses.
+install_site default <<EOF
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
     server_tokens off;
     location /.well-known/acme-challenge/ { root /var/www/acme; }
-    location / { return 301 https://\$host\$request_uri; }
+    location / { return 301 https://$HOST\$request_uri; }
 }
 EOF
-sudo nginx -t -q && sudo systemctl reload nginx
 
 resolves() {
   for _ in 1 2 3 4 5; do
@@ -349,7 +390,35 @@ fi
 if ! sudo test -f /etc/letsencrypt/live/$HOST/fullchain.pem; then
   sudo certbot certonly --webroot -w /var/www/acme -d $HOST --non-interactive --agree-tos --register-unsafely-without-email --quiet
 fi
-sudo tee /etc/nginx/sites-available/cumulus-id-russia >/dev/null <<EOF
+# The first server below takes every HTTPS connection that asks for another name, or none (the bare
+# IP): no certificate is shown and nothing reaches the app, which is passed the client's Host. nginx
+# takes the handshake's protocol versions from this default server, so they are set in both.
+# Sign-up, sign-in and MFA POSTs are limited per client address: the app counts no attempts, and a
+# wrong MFA code leaves its challenge open for more guesses until it expires. The match is on the
+# request line as sent, not nginx's \$uri: nginx and the app tidy paths differently (backslashes,
+# encoded slashes, //), and a spelling the app routes must not slip past. Other requests, OpenID
+# Connect tokens included, have an empty key and are not limited. Many users can share one address
+# (mobile carriers), so sign-in allows a burst.
+install_site cumulus-id-russia <<EOF
+map "\$request_method \$request_uri" \$cid_auth_key {
+    default "";
+    "~^POST [^?]*(signup|signin)" \$binary_remote_addr;
+}
+map "\$request_method \$request_uri" \$cid_mfa_key {
+    default "";
+    "~^POST [^?]*mfa" \$binary_remote_addr;
+}
+limit_req_zone \$cid_auth_key zone=cid_auth:10m rate=1r/s;
+limit_req_zone \$cid_mfa_key zone=cid_mfa:10m rate=10r/m;
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    server_tokens off;
+    ssl_reject_handshake on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    return 444;
+}
 server {
     listen 443 ssl http2;
     listen [::]:443 ssl http2;
@@ -361,6 +430,14 @@ server {
     add_header Strict-Transport-Security "max-age=31536000" always;
     client_max_body_size 20M;
     gzip on;
+    limit_req zone=cid_auth burst=30 nodelay;
+    limit_req zone=cid_mfa burst=10 nodelay;
+    limit_req_status 429;
+    error_page 429 @too_many;
+    location @too_many {
+        default_type application/json;
+        return 429 '{"error":"Too many attempts. Please try again in a minute.","code":"rate_limited"}';
+    }
     location / {
         proxy_pass http://127.0.0.1:$PORT;
         proxy_http_version 1.1;
@@ -371,8 +448,58 @@ server {
     }
 }
 EOF
-sudo ln -sf /etc/nginx/sites-available/cumulus-id-russia /etc/nginx/sites-enabled/cumulus-id-russia
-sudo nginx -t -q && sudo systemctl reload nginx
 echo -e '#!/bin/sh\nsystemctl reload nginx' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh >/dev/null
 sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+# certbot renews on its own timer; if that stops (or nginx keeps the old certificate) nothing reports
+# it. So check the certificate nginx actually serves, once a day: this unit fails (systemctl --failed,
+# journal) when it has under 14 days left, is not trusted or names another host, or nothing answers.
+# It connects to this server only, as a throwaway user with no access to the keys or the data.
+sudo tee /etc/systemd/system/cumulus-id-cert-check.service >/dev/null <<EOF
+[Unit]
+Description=Cumulus://ID (Russia) check that the served TLS certificate is not about to expire
+After=nginx.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+DynamicUser=true
+ExecStart=/bin/bash -c 'set -o pipefail; openssl s_client -connect 127.0.0.1:443 -servername $HOST -verify_hostname $HOST -verify_return_error </dev/null | openssl x509 -noout -checkend 1209600'
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+EOF
+sudo tee /etc/systemd/system/cumulus-id-cert-check.timer >/dev/null <<'UNIT'
+[Unit]
+Description=Daily Cumulus://ID (Russia) TLS certificate check
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now cumulus-id-cert-check.timer >/dev/null 2>&1
 log "cert: $(sudo openssl x509 -in /etc/letsencrypt/live/$HOST/fullchain.pem -noout -enddate)"

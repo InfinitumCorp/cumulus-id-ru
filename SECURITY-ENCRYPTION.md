@@ -70,20 +70,31 @@ journalctl -u cumulus-id-backup-check -u cumulus-id-backup -n 50
 
 ## Restoring a backup
 
-Run as `cumulusid` (it owns the backups directory and the database). The dump is streamed into
-`pg_restore`, so no plaintext copy is written to disk, and the key travels on stdin, not on a
-command line.
+Use `scripts/restore.sh` (run from your machine; `FILE` is the full path on the server). The dump is
+streamed into `pg_restore`, so no plaintext copy is written to disk, and the key travels on stdin,
+not on a command line.
 
 ```sh
-# on the server
 F=/var/lib/cumulus-id/backups/cumulus_id-20261206.dump.inf5
-open_backup() {
-  sudo cat /etc/cumulus-id/inf512-master-key | sudo -u cumulusid sh -c \
-    'INF512_MASTER_KEY=$(cat) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs open "$1" -' sh "$F"
-}
-open_backup | { pg_restore --list; cat >/dev/null; }                             # review first
-open_backup | sudo -u cumulusid pg_restore -h /var/run/postgresql -d cumulus_id --clean
+ssh cumulus-id-russia "sudo bash -s -- --check $F" < scripts/restore.sh   # try it, change nothing
+ssh cumulus-id-russia "sudo bash -s -- $F" < scripts/restore.sh           # make it the live database
 ```
+
+It restores into a new database in one transaction, checks that the accounts table is there, then
+stops `cumulus-id`, renames the live database to `cumulus_id_before_restore_<UTC time>` and the new
+one to `cumulus_id`, starts the service and checks that it answers. If the backup cannot be opened
+or restored, the live database and the service are not touched. Everything newer than the backup is
+only in the kept database. It holds account data and no nightly backup covers it; remove it with
+`sudo -u postgres dropdb <name>` once you no longer need it.
+
+Do not restore with `pg_restore --clean` into the live database: after a later release has added
+tables that reference older ones, it cannot drop the old tables, carries on past the errors and
+leaves the data unrestored or mixed.
+
+Before a deploy switches releases, `setup.sh` copies a fresh backup to
+`backups/predeploy-<sha>/`. Restore it the same way (set `F` to that file; keep the
+file name, it is bound into the envelope). The nightly prune does not touch these copies, so they
+keep account data, including accounts deleted since, until you remove them by hand.
 
 `open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it.
 `INF512_SRC_SHA` in `scripts/setup.sh` pins the commit the server downloads the sealer from;
@@ -99,7 +110,8 @@ HKDF-SHA-512, GCM (Node + WebCrypto byte-parity), XTS raw blocks, IEEE 1619 vect
 round-trip through the real repo call path; tamper/wrong-key/wrong-info rejection; loud failure on
 missing/garbage master keys; verify-before-rename; backups dir safety; backup freshness; migration
 idempotence; retention pruning. It also checks the systemd units in `setup.sh`, the sealer pin and
-`check.sh`. `bash test/harness.sh` is an end-to-end run of the actual CLI (stubbed `pg_dump`):
+`check.sh`, and runs `restore.sh` against a throwaway PostgreSQL (skipped where the server binaries
+are not installed). `bash test/harness.sh` is an end-to-end run of the actual CLI (stubbed `pg_dump`):
 seal → restore byte-identical → tamper → wrong key → missing key → legacy migration → prune.
 
 ## Honest scope: what is deliberately NOT covered

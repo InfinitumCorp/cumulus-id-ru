@@ -6,7 +6,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -33,7 +33,7 @@ esac
 `,
 };
 
-const RELEASE = SETUP.match(/^REL=[\s\S]*?(?=^# Remember what was current)/m)?.[0];
+const RELEASE = SETUP.match(/^REL=[\s\S]*?(?=^log "code )/m)?.[0];
 const SEALER = SETUP.match(/^INF512_REL=[\s\S]*?(?=^sudo ln -sfn "\$INF512_REL")/m)?.[0];
 
 const FILES = [
@@ -132,4 +132,22 @@ test("setup.sh redoes a backup sealer whose download did not finish", { skip }, 
     assert.deepEqual(second.calls, ["download"]);
     assert.ok(!existsSync(`${rel}.partial`));
   });
+});
+
+test("setup.sh removes its temporary directory however it ends", { skip }, () => {
+  const head = SETUP.match(/^TMP=\$\(mktemp -d\)\n(?:trap .*\n)?/m)?.[0];
+  assert.ok(head, "mktemp line not found in setup.sh");
+  for (const [end, status] of [["true", 0], ["false", 1], ["exit 3", 3]]) {
+    const dir = mkdtempSync(join(tmpdir(), "cid-tmp-"));
+    try {
+      const r = spawnSync("bash", ["-c", `set -euo pipefail\n${head}touch "$TMP/download"\n${end}\n`], {
+        encoding: "utf8",
+        env: { ...process.env, TMPDIR: dir },
+      });
+      assert.equal(r.status, status, r.stderr);
+      assert.deepEqual(readdirSync(dir), [], end);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

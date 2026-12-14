@@ -17,6 +17,20 @@ if [ "$issuer" = "$BASE/realms/cumulus" ]; then echo "ok   issuer is $issuer"; e
 to=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 "${BASE/https:/http:}/")
 if [ "$to" = "$BASE/" ]; then echo "ok   redirect target $to"; else echo "FAIL redirect target: '$to', want $BASE/"; fail=1; fi
 
+# The certificate actually served must have time left. Certbot renews well before 14 days remain, so
+# less than that means renewal (or the nginx reload after it) has stopped working.
+# %{certs} lists the server's chain; openssl reads the first certificate, which is the site's own.
+certs=$(curl -s -o /dev/null -w '%{certs}' --max-time 20 "$BASE/")
+if ! end=$(printf '%s\n' "$certs" | openssl x509 -noout -enddate 2>/dev/null); then
+  echo "FAIL certificate: none read from $BASE/"
+  fail=1
+elif printf '%s\n' "$certs" | openssl x509 -noout -checkend $((14 * 86400)) >/dev/null; then
+  echo "ok   certificate valid until ${end#notAfter=}"
+else
+  echo "FAIL certificate: expires ${end#notAfter=}, less than 14 days left"
+  fail=1
+fi
+
 # Response headers of the home page: HSTS and every cookie it sets. Cookie values are never printed.
 host=${BASE#*://}
 host=${host%%[/:]*}

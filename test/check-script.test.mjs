@@ -21,6 +21,7 @@ const GOOD = "Set-Cookie: sid=s3cr3tvalue; HttpOnly; Path=/; SameSite=Lax; Secur
 const STUB = `#!/bin/sh
 for url; do :; done
 case "$*" in
+  *'%{certs}'*) printf '%s' "$STUB_CERTS" ;;
   *'%{redirect_url}'*) printf '%s' "$STUB_REDIRECT" ;;
   *'%{http_code}'*) case "$url" in http://*) printf 301 ;; *) printf 200 ;; esac ;;
   *'-D -'*) printf '%s' "$STUB_HEADERS"; exit "$STUB_HEADERS_EXIT" ;;
@@ -28,7 +29,20 @@ case "$*" in
 esac
 `;
 
-function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0 } = {}) {
+// A throwaway self-signed certificate, in the shape curl's %{certs} prints it.
+function certs(days) {
+  const r = spawnSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+      "-keyout", "/dev/null", "-days", String(days), "-subj", "/CN=ru-id.cumuluscloud.app"],
+    { encoding: "utf8" },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  return `Subject:CN = ru-id.cumuluscloud.app\n${r.stdout}`;
+}
+const FRESH = skip ? "" : certs(60);
+
+function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cid-check-"));
   try {
     writeFileSync(join(dir, "curl"), STUB);
@@ -40,6 +54,7 @@ function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0 } 
         PATH: `${dir}${delimiter}${process.env.PATH}`,
         BASE,
         STUB_REDIRECT: redirect,
+        STUB_CERTS: served,
         STUB_HEADERS: ["HTTP/2 200", ...headers, "", ""].join("\r\n"),
         STUB_HEADERS_EXIT: String(headersExit),
       },
@@ -92,4 +107,18 @@ test("check.sh fails on missing or short HSTS, a wrong redirect, or no response"
   const dead = run({ headers: [], headersExit: 28 });
   assert.equal(dead.code, 1, dead.out);
   assert.match(dead.out, /FAIL response headers/);
+});
+
+test("check.sh fails when the served certificate is close to expiry or cannot be read", { skip }, () => {
+  const fresh = run();
+  assert.match(fresh.out, /ok {3}certificate valid until /);
+  const soon = run({ served: certs(13) });
+  assert.equal(soon.code, 1, soon.out);
+  assert.match(soon.out, /FAIL certificate: expires .*less than 14 days left/);
+  // Only the first certificate is the site's: a long-lived issuer after it must not hide it.
+  const chain = run({ served: certs(3) + FRESH });
+  assert.equal(chain.code, 1, chain.out);
+  const none = run({ served: "" });
+  assert.equal(none.code, 1, none.out);
+  assert.match(none.out, /FAIL certificate: none read/);
 });
