@@ -474,6 +474,9 @@ fi
 # encoded slashes, //), and a spelling the app routes must not slip past. Other requests, OpenID
 # Connect tokens included, have an empty key and are not limited. Many users can share one address
 # (mobile carriers), so sign-in allows a burst.
+# nginx takes in a whole request body, spilling to disk, before the app sees it, signed in or not.
+# No handler in the pinned app reads over 2 MiB (most stop at 1 MB), so anything larger is refused
+# at once instead of filling the disk the database is on. Re-check on a SHA bump.
 install_site cumulus-id-russia <<EOF
 map "\$request_method \$request_uri" \$cid_auth_key {
     default "";
@@ -503,7 +506,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/$HOST/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     add_header Strict-Transport-Security "max-age=31536000" always;
-    client_max_body_size 20M;
+    client_max_body_size 2m;
     gzip on;
     limit_req zone=cid_auth burst=30 nodelay;
     limit_req zone=cid_mfa burst=10 nodelay;
