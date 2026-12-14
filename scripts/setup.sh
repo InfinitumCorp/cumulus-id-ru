@@ -158,6 +158,31 @@ net.Server.prototype.listen = function (...args) {
 JS
 sudo chmod 644 $LOOPBACK
 
+# The pinned app parses the request target outside any try and does not await its handler, so one
+# unauthenticated "GET //" is an unhandled rejection that stops the process, and it can be repeated
+# to keep sign-in down. This preload runs the same parse first and answers 400 when it throws.
+# (infinitum-nexus main handles this; remove the preload once SHA includes that.)
+GUARD=/opt/cumulus-id/request-guard.cjs
+sudo tee $GUARD >/dev/null <<'JS'
+// Written by scripts/setup.sh: a request target the app cannot parse is answered 400 before it.
+const http = require("node:http");
+const emit = http.Server.prototype.emit;
+http.Server.prototype.emit = function (event, ...args) {
+  if (event === "request") {
+    const [req, res] = args;
+    try {
+      new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end('{"error":"Bad request"}');
+      return true;
+    }
+  }
+  return emit.call(this, event, ...args);
+};
+JS
+sudo chmod 644 $GUARD
+
 # All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
 # No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
 # copy and remove the keys as root, are not restricted by these settings.
@@ -175,7 +200,7 @@ Group=cumulusid
 WorkingDirectory=/opt/cumulus-id/current/apps/spectre
 EnvironmentFile=/etc/cumulus-id/env
 ExecStartPre=+/bin/sh -c 'install -m 0400 -o cumulusid -g cumulusid /etc/cumulus-id/oidc-signing-key.jwk /run/cumulus-id-key.jwk'
-ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node --require $LOOPBACK src/server/main.ts'
+ExecStart=/bin/sh -c 'CID_OIDC_SIGNING_KEY=\$(cat /run/cumulus-id-key.jwk) exec /usr/local/bin/node --require $LOOPBACK --require $GUARD src/server/main.ts'
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

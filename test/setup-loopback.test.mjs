@@ -57,6 +57,6 @@ test("preload: a host that is named is left alone", () => {
 
 test("the service starts the app with the preload", () => {
   assert.match(SETUP, /^LOOPBACK=\/opt\/cumulus-id\/loopback\.cjs$/m);
-  assert.match(SETUP, /^ExecStart=.* exec \/usr\/local\/bin\/node --require \$LOOPBACK src\/server\/main\.ts'$/m);
+  assert.match(SETUP, /^ExecStart=.* exec \/usr\/local\/bin\/node --require \$LOOPBACK --require \$GUARD src\/server\/main\.ts'$/m);
   assert.ok(SETUP.indexOf("tee $LOOPBACK") < SETUP.indexOf("systemctl restart cumulus-id"));
 });
