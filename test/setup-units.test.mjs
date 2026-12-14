@@ -81,6 +81,12 @@ test("main unit keeps its hardening", () => {
   assert.deepEqual(d.get("UMask"), ["0077"]);
 });
 
+test("main unit: the app exchanges packets with this server only", () => {
+  const d = serviceDirectives(heredocFor("/etc/systemd/system/cumulus-id.service"));
+  assert.deepEqual(d.get("IPAddressDeny"), ["any"]);
+  assert.deepEqual(d.get("IPAddressAllow"), ["localhost"], "a second entry would open a way out");
+});
+
 for (const [unit, families] of [
   ["cumulus-id.service", "AF_UNIX AF_INET AF_INET6 AF_NETLINK"],
   ["cumulus-id-backup.service", "AF_UNIX"],
