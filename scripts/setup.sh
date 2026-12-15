@@ -199,6 +199,10 @@ JS
 sudo chmod 644 $GUARD
 
 # All three units are sandboxed (no capabilities, devices or kernel access, syscall allow-list).
+# The app itself may only exchange packets with this server (IPAddressDeny): nginx reaches it over
+# loopback and Postgres over a Unix socket. It has code that calls outside services (wallet RPC, AI,
+# social sign-in) which nothing here configures; this keeps such a call from leaving Russia, and
+# keeps the app away from the cloud's metadata address.
 # No MemoryDenyWriteExecute: Node's JIT needs writable-executable memory. The "+" commands, which
 # copy and remove the keys as root, are not restricted by these settings.
 # The key is one line of JSON. At each start root copies it to /run (readable only by the service user)
@@ -242,6 +246,8 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target
@@ -468,6 +474,9 @@ fi
 # encoded slashes, //), and a spelling the app routes must not slip past. Other requests, OpenID
 # Connect tokens included, have an empty key and are not limited. Many users can share one address
 # (mobile carriers), so sign-in allows a burst.
+# nginx takes in a whole request body, spilling to disk, before the app sees it, signed in or not.
+# No handler in the pinned app reads over 2 MiB (most stop at 1 MB), so anything larger is refused
+# at once instead of filling the disk the database is on. Re-check on a SHA bump.
 install_site cumulus-id-russia <<EOF
 map "\$request_method \$request_uri" \$cid_auth_key {
     default "";
@@ -497,7 +506,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/$HOST/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     add_header Strict-Transport-Security "max-age=31536000" always;
-    client_max_body_size 20M;
+    client_max_body_size 2m;
     gzip on;
     limit_req zone=cid_auth burst=30 nodelay;
     limit_req zone=cid_mfa burst=10 nodelay;

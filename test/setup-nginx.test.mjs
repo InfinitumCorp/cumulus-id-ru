@@ -125,7 +125,7 @@ async function serve(t) {
     "-days", "30", "-subj", `/CN=${HOST}`, "-addext", `subjectAltName=DNS:${HOST}`], { stdio: "ignore" });
 
   const seen = [];
-  const app = createServer((req, res) => { seen.push(req.headers.host); res.end("ok"); });
+  const app = createServer((req, res) => { seen.push(req.headers.host); req.resume().on("end", () => res.end("ok")); });
   const appPort = await listening(app);
   t.after(() => app.close());
   const probe = createTcpServer();
@@ -230,4 +230,29 @@ test("nginx sites: MFA codes get a tighter limit (real nginx)", REAL, async (t) 
   assert.deepEqual(got.slice(0, 11), Array(11).fill(200), errors());
   assert.deepEqual(got.slice(11), Array(9).fill(429), got.join(","));
   assert.equal((await send(port, ca, "POST", "/api/auth/signin")).status, 200, "sign-in has its own limit");
+});
+
+/** Status of a sign-out POST declaring `length` bytes; the body is sent only when `send` is set. */
+function upload(port, ca, length, { send: sendBody }) {
+  return new Promise((done, fail) => {
+    const req = request({ host: "127.0.0.1", port, method: "POST", path: "/api/auth/signout", servername: HOST,
+      headers: { host: HOST, "content-length": length }, agent: false, ca, timeout: 10_000 }, (res) => {
+      res.resume();
+      done(res.statusCode);
+      if (!sendBody) req.destroy();
+    });
+    req.on("timeout", () => req.destroy(new Error("timed out")));
+    req.on("error", fail);
+    if (sendBody) req.end(Buffer.alloc(length));
+    else req.flushHeaders();
+  });
+}
+
+test("nginx sites: a body over 2 MiB is refused before it is taken in (real nginx)", REAL, async (t) => {
+  const { port, ca, seen, errors } = await serve(t);
+  const limit = 2 * 1024 * 1024; // the largest body any handler in the pinned app reads
+  assert.equal(await upload(port, ca, limit, { send: true }), 200, errors());
+  assert.equal(seen.length, 1);
+  assert.equal(await upload(port, ca, limit + 1, { send: false }), 413, errors());
+  assert.equal(seen.length, 1, "the refused request does not reach the app");
 });
