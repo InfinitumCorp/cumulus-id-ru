@@ -143,7 +143,8 @@ async function serve(t) {
     .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
     .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
     .replace(`/etc/letsencrypt/live/${HOST}/privkey.pem`, key)
-    .replace("127.0.0.1:3000", `127.0.0.1:${appPort}`);
+    .replace("127.0.0.1:3000", `127.0.0.1:${appPort}`)
+    .replaceAll("/var/log/nginx/access.log", join(dir, "access.log"));
   const temp = ["client_body", "proxy", "fastcgi", "uwsgi", "scgi"]
     .map((name) => `${name}_temp_path ${join(dir, name)};`).join("\n");
   const main = join(dir, "nginx.conf");
@@ -160,7 +161,9 @@ async function serve(t) {
   for (let i = 0; i < 100 && nginx.exitCode === null && !(await open()); i++) {
     await new Promise((done) => setTimeout(done, 50));
   }
-  return { port, ca: readFileSync(cert), seen, errors: () => errors };
+  const accessLog = join(dir, "access.log");
+  const logged = () => (existsSync(accessLog) ? readFileSync(accessLog, "utf8").split("\n").filter(Boolean) : []);
+  return { port, ca: readFileSync(cert), seen, logged, errors: () => errors };
 }
 
 const REAL = { skip: existsSync(NGINX) ? false : `no nginx at ${NGINX}` };
@@ -177,10 +180,10 @@ test("nginx sites: over HTTPS only this host's name reaches the app (real nginx)
   });
 
 /** One request with the path sent exactly as written. */
-function send(port, ca, method, path) {
+function send(port, ca, method, path, headers = {}) {
   return new Promise((done, fail) => {
-    const req = request({ host: "127.0.0.1", port, method, path, servername: HOST, headers: { host: HOST }, agent: false,
-      ca, timeout: 10_000 }, (res) => {
+    const req = request({ host: "127.0.0.1", port, method, path, servername: HOST, headers: { host: HOST, ...headers },
+      agent: false, ca, timeout: 10_000 }, (res) => {
       let body = "";
       res.on("data", (chunk) => { body += chunk; });
       res.on("end", () => done({ status: res.statusCode, headers: res.headers, body }));
@@ -229,6 +232,30 @@ test("nginx sites: MFA codes get a tighter limit (real nginx)", REAL, async (t) 
   assert.deepEqual(got.slice(0, 11), Array(11).fill(200), errors());
   assert.deepEqual(got.slice(11), Array(9).fill(429), got.join(","));
   assert.equal((await send(port, ca, "POST", "/api/auth/signin")).status, 200, "sign-in has its own limit");
+});
+
+test("nginx sites: no query string is logged, on either port", (t) => {
+  const r = run(t);
+  assert.match(r.file("default"), /^\s*access_log off;$/m);
+  const https = r.file("cumulus-id-russia");
+  const servers = https.match(/^server \{$/gm).length;
+  assert.equal(https.match(/^\s*access_log \/var\/log\/nginx\/access\.log cid_paths;$/gm)?.length, servers, https);
+  assert.doesNotMatch(https.match(/^log_format [^;]*;/m)[0], /\$(request|request_uri|args|query_string|http_referer)\b|\$arg_/);
+});
+
+test("nginx sites: the access log keeps paths, not query strings (real nginx)", REAL, async (t) => {
+  const { port, ca, logged, errors } = await serve(t);
+  const logout = "/realms/cumulus/protocol/openid-connect/logout";
+  await send(port, ca, "GET", `${logout}?id_token_hint=aaa.SECRET.ccc&state=SECRET`, {
+    referer: "https://app.example.test/return?code=SECRET#SECRET", "user-agent": "probe/1" });
+  await send(port, ca, "GET", "/");
+  for (let i = 0; i < 100 && logged().length < 2; i++) await new Promise((done) => setTimeout(done, 50));
+  const lines = logged();
+  assert.equal(lines.length, 2, errors());
+  assert.doesNotMatch(lines.join("\n"), /SECRET|\?/);
+  assert.ok(lines[0].startsWith("127.0.0.1 - - ["), lines[0]);
+  assert.ok(lines[0].endsWith(`"GET ${logout} HTTP/1.1" 200 2 "https://app.example.test/return" "probe/1"`), lines[0]);
+  assert.ok(lines[1].endsWith('"GET / HTTP/1.1" 200 2 "-" "-"'), lines[1]);
 });
 
 /** Status of a sign-out POST declaring `length` bytes; the body is sent only when `send` is set. */
