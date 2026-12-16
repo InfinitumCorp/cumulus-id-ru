@@ -4,6 +4,11 @@
 # sessions live only on this server. No Claude, no social sign-in, no outside mail or SMS providers.
 # Re-runnable; run again to upgrade (bump SHA).
 set -euo pipefail
+# This script arrives on stdin (`ssh ... 'bash -s' < scripts/setup.sh`). Everything below is one block,
+# closed on the last line: bash reads all of it before running any of it, so a command that reads
+# stdin cannot swallow the steps after it (the run would end early and still exit 0), and a copy cut
+# off on the way does not run at all.
+{
 # infinitum-nexus commit to run (apps/spectre, the code behind id.cumuluscloud.app).
 SHA=2d96081798f33277ac7df1e3ca88f32a57b8c1d7
 HOST=ru-id.cumuluscloud.app
@@ -598,3 +603,5 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-cert-check.timer >/dev/null 2>&1
 log "cert: $(sudo openssl x509 -in /etc/letsencrypt/live/$HOST/fullchain.pem -noout -enddate)"
+exit 0
+} </dev/null
