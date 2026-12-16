@@ -13,6 +13,18 @@ check "OIDC discovery" 200 "$BASE/.well-known/openid-configuration"
 check "HTTP redirects to HTTPS" 301 "${BASE/https:/http:}/"
 issuer=$(curl -s --max-time 20 "$BASE/.well-known/openid-configuration" | sed -n 's/.*"issuer" *: *"\([^"]*\)".*/\1/p')
 if [ "$issuer" = "$BASE/realms/cumulus" ]; then echo "ok   issuer is $issuer"; else echo "FAIL issuer: '$issuer'"; fail=1; fi
+# Sites verify every sign-in against the signing keys, so discovery answering is not enough: the key
+# list it names must be on this site and hold at least one key.
+jwks=$(curl -s --max-time 20 "$BASE/.well-known/openid-configuration" | sed -n 's/.*"jwks_uri" *: *"\([^"]*\)".*/\1/p')
+if [[ $jwks != "$BASE/"* ]]; then
+  echo "FAIL signing keys: jwks_uri '$jwks' is not on $BASE"
+  fail=1
+elif curl -sf --max-time 20 "$jwks" | grep -q '"kty" *:'; then
+  echo "ok   signing keys served"
+else
+  echo "FAIL signing keys: no key read from $jwks"
+  fail=1
+fi
 # The redirect must go to this same site over HTTPS, not merely answer 301.
 to=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 "${BASE/https:/http:}/")
 if [ "$to" = "$BASE/" ]; then echo "ok   redirect target $to"; else echo "FAIL redirect target: '$to', want $BASE/"; fail=1; fi

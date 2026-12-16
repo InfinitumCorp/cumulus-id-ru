@@ -26,7 +26,10 @@ case "$*" in
   *'%{redirect_url}'*) printf '%s' "$STUB_REDIRECT" ;;
   *'%{http_code}'*) case "$url" in *:3000/) printf '%s' "$STUB_APP_PORT" ;; http://*) printf 301 ;; *) printf 200 ;; esac ;;
   *'-D -'*) printf '%s' "$STUB_HEADERS"; exit "$STUB_HEADERS_EXIT" ;;
-  *) printf '{"issuer":"${BASE}/realms/cumulus"}' ;;
+  *) case "$url" in
+      */certs) printf '%s' "$STUB_JWKS"; exit "$STUB_JWKS_EXIT" ;;
+      *) printf '{"issuer":"${BASE}/realms/cumulus","jwks_uri":"%s","x":1}' "$STUB_JWKS_URI" ;;
+    esac ;;
 esac
 `;
 
@@ -42,8 +45,10 @@ function certs(days) {
   return `Subject:CN = ru-id.cumuluscloud.app\n${r.stdout}`;
 }
 const FRESH = skip ? "" : certs(60);
+const JWKS_URI = `${BASE}/realms/cumulus/protocol/openid-connect/certs`;
+const JWKS = '{"keys":[{"kty":"EC","crv":"P-256","kid":"k1"}]}';
 
-function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH, appPort = "000", bigBody = "413" } = {}) {
+function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH, appPort = "000", bigBody = "413", jwksUri = JWKS_URI, jwks = JWKS, jwksExit = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cid-check-"));
   try {
     writeFileSync(join(dir, "curl"), STUB);
@@ -59,6 +64,9 @@ function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, s
         STUB_APP_PORT: appPort,
         STUB_BIG_BODY: bigBody,
         STUB_SENT: join(dir, "sent"),
+        STUB_JWKS_URI: jwksUri,
+        STUB_JWKS: jwks,
+        STUB_JWKS_EXIT: String(jwksExit),
         STUB_HEADERS: ["HTTP/2 200", ...headers, "", ""].join("\r\n"),
         STUB_HEADERS_EXIT: String(headersExit),
       },
@@ -143,5 +151,19 @@ test("check.sh fails when a body over 2 MiB is not refused with 413", { skip }, 
     const r = run({ bigBody });
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, new RegExp(`^FAIL body over 2 MiB: got ${bigBody}, want 413`, "m"));
+  }
+});
+
+test("check.sh fails when the signing keys are missing, empty or named off this site", { skip }, () => {
+  assert.match(run().out, /^ok   signing keys served$/m);
+  for (const opts of [{ jwks: '{"keys":[]}' }, { jwks: "<html>502</html>" }, { jwks: "", jwksExit: 22 }]) {
+    const r = run(opts);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^FAIL signing keys: no key read from /m);
+  }
+  for (const jwksUri of ["", "https://elsewhere.example/certs", `${BASE}.evil.example/certs`]) {
+    const r = run({ jwksUri });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /^FAIL signing keys: jwks_uri /m);
   }
 });
