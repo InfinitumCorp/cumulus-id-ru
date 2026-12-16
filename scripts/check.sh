@@ -23,6 +23,12 @@ host=${host%%[/:]*}
 got=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$host:3000/")
 if [ "$got" = 000 ]; then echo "ok   app port 3000 does not answer"; else echo "FAIL app port 3000 answers ($got): it must listen on 127.0.0.1 only"; fail=1; fi
 
+# nginx must refuse a body over 2 MiB itself; otherwise anyone's upload is spooled to the server's disk.
+# It also shows the current site config from setup.sh is live. The bytes are zeros, one over the limit.
+got=$(head -c $((2 * 1024 * 1024 + 1)) /dev/zero |
+  curl -s -o /dev/null -w '%{http_code}' --max-time 30 --data-binary @- "$BASE/")
+if [ "$got" = 413 ]; then echo "ok   body over 2 MiB refused (413)"; else echo "FAIL body over 2 MiB: got $got, want 413 (run setup.sh)"; fail=1; fi
+
 # The certificate actually served must have time left. Certbot renews well before 14 days remain, so
 # less than that means renewal (or the nginx reload after it) has stopped working.
 # %{certs} lists the server's chain; openssl reads the first certificate, which is the site's own.

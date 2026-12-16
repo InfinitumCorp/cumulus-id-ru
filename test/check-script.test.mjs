@@ -5,7 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -21,6 +21,7 @@ const GOOD = "Set-Cookie: sid=s3cr3tvalue; HttpOnly; Path=/; SameSite=Lax; Secur
 const STUB = `#!/bin/sh
 for url; do :; done
 case "$*" in
+  *--data-binary*) printf '%s' "$(wc -c)" > "$STUB_SENT"; printf '%s' "$STUB_BIG_BODY" ;;
   *'%{certs}'*) printf '%s' "$STUB_CERTS" ;;
   *'%{redirect_url}'*) printf '%s' "$STUB_REDIRECT" ;;
   *'%{http_code}'*) case "$url" in *:3000/) printf '%s' "$STUB_APP_PORT" ;; http://*) printf 301 ;; *) printf 200 ;; esac ;;
@@ -42,7 +43,7 @@ function certs(days) {
 }
 const FRESH = skip ? "" : certs(60);
 
-function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH, appPort = "000" } = {}) {
+function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, served = FRESH, appPort = "000", bigBody = "413" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cid-check-"));
   try {
     writeFileSync(join(dir, "curl"), STUB);
@@ -56,11 +57,14 @@ function run({ headers = [HSTS, GOOD], redirect = `${BASE}/`, headersExit = 0, s
         STUB_REDIRECT: redirect,
         STUB_CERTS: served,
         STUB_APP_PORT: appPort,
+        STUB_BIG_BODY: bigBody,
+        STUB_SENT: join(dir, "sent"),
         STUB_HEADERS: ["HTTP/2 200", ...headers, "", ""].join("\r\n"),
         STUB_HEADERS_EXIT: String(headersExit),
       },
     });
-    return { code: r.status, out: r.stdout + r.stderr };
+    const sent = existsSync(join(dir, "sent")) ? Number(readFileSync(join(dir, "sent"), "utf8")) : 0;
+    return { code: r.status, out: r.stdout + r.stderr, sent };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -129,4 +133,15 @@ test("check.sh fails when the app's own port answers from outside", { skip }, ()
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /^FAIL app port 3000 answers \(200\)/m);
   assert.match(run().out, /^ok   app port 3000 does not answer$/m);
+});
+
+test("check.sh fails when a body over 2 MiB is not refused with 413", { skip }, () => {
+  const good = run();
+  assert.match(good.out, /^ok   body over 2 MiB refused \(413\)$/m);
+  assert.equal(good.sent, 2 * 1024 * 1024 + 1);
+  for (const bigBody of ["200", "404", "000"]) {
+    const r = run({ bigBody });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`^FAIL body over 2 MiB: got ${bigBody}, want 413`, "m"));
+  }
 });

@@ -255,3 +255,23 @@ test("nginx sites: a body over 2 MiB is refused before it is taken in (real ngin
   assert.equal(await upload(port, ca, limit + 1, { send: false }), 413, errors());
   assert.equal(seen.length, 1, "the refused request does not reach the app");
 });
+
+test("nginx sites: check.sh's oversized-body probe gets 413 from this config (real nginx)", REAL, async (t) => {
+  const { port, ca, seen, errors } = await serve(t);
+  const script = readFileSync(new URL("../scripts/check.sh", import.meta.url), "utf8");
+  const probe = /^got=\$\(head -c .*\n.*--data-binary.*\)$/m.exec(script)?.[0];
+  assert.ok(probe, "the body probe was not found in check.sh");
+  const home = mkdtempSync(join(tmpdir(), "setup-nginx-curl-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, "ca.pem"), ca);
+  writeFileSync(join(home, ".curlrc"), `cacert = "${join(home, "ca.pem")}"\nconnect-to = "${HOST}:443:127.0.0.1:${port}"\nnoproxy = "*"\n`);
+  // Not spawnSync: the stub app runs in this process and has to be able to answer.
+  const curl = spawn("bash", ["-c", `${probe}\nprintf %s "$got"`], {
+    env: { ...process.env, CURL_HOME: home, HOME: home, BASE: `https://${HOST}` },
+  });
+  let out = "";
+  curl.stdout.on("data", (chunk) => { out += chunk; });
+  await new Promise((done) => curl.on("close", done));
+  assert.equal(out, "413", errors());
+  assert.deepEqual(seen, [], "the upload does not reach the app");
+});
