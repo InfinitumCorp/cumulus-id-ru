@@ -132,7 +132,13 @@ async function serve(t) {
   const port = await listening(probe);
   await new Promise((done) => probe.close(done));
 
-  const config = run(t).file("cumulus-id-russia")
+  const written = run(t).file("cumulus-id-russia");
+  // The limits that ship. The served copy refills one token a minute instead, so that how long the
+  // requests take on a loaded machine cannot change which of them are refused.
+  assert.match(written, /zone=cid_auth:10m rate=1r\/s;/);
+  assert.match(written, /zone=cid_mfa:10m rate=10r\/m;/);
+  const config = written
+    .replace(/(zone=cid_(?:auth|mfa):10m rate=)\d+r\/[sm];/g, "$11r/m;")
     .replace(/^\s*listen \[::\]:443.*$/gm, "")
     .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
     .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
@@ -195,24 +201,17 @@ test("nginx sites: sign-up and sign-in POSTs are rate limited, other requests ar
   const { port, ca, seen, errors } = await serve(t);
   const got = await statuses(port, ca, 45, "POST", "/api/auth/signin");
   assert.deepEqual(got.slice(0, 31), Array(31).fill(200), `the burst goes through ${errors()}`);
-  assert.ok(got.slice(31).filter((status) => status === 429).length >= 10, got.join(","));
+  assert.deepEqual(got.slice(31), Array(14).fill(429), got.join(","));
   const reached = seen.length;
-  let answered = 0;
 
   // Spellings the app routes to sign-in or sign-up, whatever nginx makes of them.
   for (const path of ["/api/auth/signup", "/api/auth/signin/finish", "/api/auth/signin?x=1", "/api\\auth\\signin",
     "/zz%2Fyy/../api/auth/signin", "//x/api/auth/signin"]) {
-    // One token returns each second, so of two requests in a row at least one is refused.
-    const pair = await statuses(port, ca, 2, "POST", path);
-    assert.ok(pair.includes(429), `${path}: ${pair}`);
-    answered += pair.filter((status) => status === 200).length;
+    assert.deepEqual(await statuses(port, ca, 2, "POST", path), [429, 429], path);
   }
-  assert.equal(seen.length - reached, answered, "refused requests do not reach the app");
+  assert.equal(seen.length, reached, "refused requests do not reach the app");
 
-  const refused = (await statuses(port, ca, 3, "POST", "/api/auth/signin")).includes(429);
-  assert.ok(refused);
-  let blocked;
-  for (let i = 0; i < 5 && blocked?.status !== 429; i++) blocked = await send(port, ca, "POST", "/api/auth/signin");
+  const blocked = await send(port, ca, "POST", "/api/auth/signin");
   assert.equal(blocked.status, 429);
   assert.match(blocked.headers["content-type"], /^application\/json/);
   assert.equal(JSON.parse(blocked.body).code, "rate_limited");
