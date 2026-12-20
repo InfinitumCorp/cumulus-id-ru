@@ -160,20 +160,35 @@ export const DOMAIN_ACTION_TYPES = [
 // Roles are permission sets; principals carry roles and attributes
 // (accountId = the signed-in account). Members may revoke only their own
 // sessions; admins hold scope:any_account. Writes to status columns need
-// an explicit column permission.
+// an explicit column permission. Reads need query:<Type> (and metric:<name>
+// for aggregates); query row rules confine members to their own account.
 export const DOMAIN_POLICY = {
   roles: {
     security_admin: [
       'action:revoke_session', 'action:disable_account', 'scope:any_account', 'read:personal',
       'write:Account.status', 'write:Session.status', 'write:Session.revokedAt',
+      'query:*', 'metric:*', 'scope:read_any_account',
     ],
-    access_admin: ['action:grant_role', 'scope:any_account'],
-    member: ['action:revoke_session', 'write:Session.status', 'write:Session.revokedAt'],
-    agent_readonly: [],
+    access_admin: [
+      'action:grant_role', 'scope:any_account',
+      'query:Identity', 'query:Account', 'query:Role', 'query:Organization', 'scope:read_any_account',
+    ],
+    member: [
+      'action:revoke_session', 'write:Session.status', 'write:Session.revokedAt',
+      'query:Account', 'query:Session', 'query:Credential', 'query:LoginAttempt',
+    ],
+    // Agents may read and aggregate everything except personal properties,
+    // and may not act.
+    agent_readonly: ['query:*', 'metric:*', 'scope:read_any_account'],
   },
   rowRules: [
     { objectType: 'Session', permission: 'action:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:any_account' },
     { objectType: 'Account', permission: 'action:*', property: 'id', attribute: 'accountId', unlessPermission: 'scope:any_account' },
+    // Reads: without scope:read_any_account a principal sees only its own account's rows.
+    { objectType: 'Account', permission: 'query:*', property: 'id', attribute: 'accountId', unlessPermission: 'scope:read_any_account' },
+    { objectType: 'Session', permission: 'query:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:read_any_account' },
+    { objectType: 'Credential', permission: 'query:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:read_any_account' },
+    { objectType: 'LoginAttempt', permission: 'query:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:read_any_account' },
   ],
   columnRules: [
     { objectType: 'Account', property: 'status', write: 'write:Account.status' },

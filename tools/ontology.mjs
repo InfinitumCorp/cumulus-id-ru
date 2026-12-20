@@ -5,6 +5,7 @@ export { saveOntology, loadOntology, serializeOntology, deserializeOntology, FIL
 export {
   ActionEngine, AuditLog, Policy, PARAM_TYPES, AUDIT_GENESIS, normalizePrincipal, permissionCovers, verifyAuditChain,
 } from './ontology/actions.mjs';
+export { QueryEngine, QUERY_LIMITS, DIRECTIONS } from './ontology/query.mjs';
 export {
   seedDomain, seedDomainLineage, seedDomainActions, DOMAIN_OBJECT_TYPES, DOMAIN_LINK_TYPES, DOMAIN_METRICS,
   DOMAIN_LINEAGE_SOURCE, DOMAIN_ACTION_TYPES, DOMAIN_POLICY,

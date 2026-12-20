@@ -208,13 +208,55 @@ Seeded roles:
 
 | Role | Permissions |
 | --- | --- |
-| `security_admin` | Revoke and disable on any account, read personal data, write the status columns |
-| `access_admin` | `grant_role` on any account |
-| `member` | Revoke own sessions only |
-| `agent_readonly` | Nothing |
+| `security_admin` | Revoke and disable on any account, read personal data, write the status columns, query and aggregate everything |
+| `access_admin` | `grant_role` on any account; query Identity, Account, Role, Organization |
+| `member` | Revoke own sessions only; query own Account, Session, Credential, LoginAttempt rows |
+| `agent_readonly` | Query and aggregate everything except `personal` properties; no actions |
 
 Lineage `action:` nodes are not yet derived from action definitions. Record them as explicit
 edges for now.
+
+## Query engine (`tools/ontology/query.mjs`)
+
+`new QueryEngine(registry, { policy })` answers reads for people and agents. It uses the same
+`Policy` as actions. Every call takes a principal first.
+
+| Call | Does |
+| --- | --- |
+| `get(p, type, id)` | One object, redacted. Missing and hidden objects both give `not_found` |
+| `search(p, { objectType, filter, orderBy, limit, offset })` | Filtered, ordered, paged search. Returns `{ total, items, nextOffset }` |
+| `neighbors(p, { from, linkTypes, direction, limit })` | Objects one link away |
+| `traverse(p, { from, maxDepth, linkTypes, direction, targetType, limit })` | Breadth-first expansion. Each object appears once, at its shortest depth, with its path |
+| `paths(p, { from, to, maxDepth, linkTypes, direction, limit })` | Every simple path between two objects, shortest first |
+| `aggregate(p, { metric, groupBy, filter })` | A governed metric, grouped by properties |
+
+- `from` and `to` are `{ objectType, id }`. `direction` is `out` (source to target), `in` or
+  `both` (the default). Link types with `directional: false` are followed either way.
+- Filters use the metric filter clauses (`eq ne in gt gte lt lte exists`). Malformed queries give
+  `invalid_query`.
+- Limits: `limit` up to 500 for search (default 50) and 1000 for traversal. `maxDepth` runs 1
+  to 6. `paths` returns at most 100 paths. A traversal that expands more than 100 000 edges
+  fails with `query_too_large`.
+- Ordering is deterministic. `orderBy` comes first, then the primary key, and missing values
+  sort last.
+
+Policy:
+
+- Reading type `T` needs `query:T`. Row rules whose permission covers `query:T` hide rows. In the
+  seeded policy, a principal without `scope:read_any_account` sees only rows for its own
+  `accountId`. Traversal never passes through hidden objects or through types the principal
+  cannot query.
+- Results are redacted with `policy.redact()`. Filtering, ordering or grouping on a property the
+  principal cannot read is refused with `policy_denied`, so a filter cannot be used to probe a
+  hidden value.
+- `aggregate` needs `metric:<name>`. Rows the principal cannot see are left out of the count.
+  Extra filters can only narrow the metric's canonical filter.
+
+Indexes: link adjacency and per-property equality indexes (used for `eq` and `in` filters) are
+built on first use. They are dropped whenever `registry.revision` changes. Every object or link
+write bumps the revision, including action commits and undos, so a query never reads a stale
+index. The engine reads the live registry, so it works the same on a registry loaded with
+`loadOntology`.
 
 ## Extending
 
@@ -223,9 +265,10 @@ a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `co
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
 `invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
 `write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`, `invalid_policy`,
-`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`.
+`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`,
+`query_too_large`.
 
 ## Still to build
 
-Search and multi-hop link traversal (query engine), an agent surface (MCP-style tool descriptors /
-HTTP) over queries and actions, and lineage derived from action definitions.
+An agent surface (MCP-style tool descriptors and an HTTP handler) over queries and actions, and
+lineage derived from action definitions.
