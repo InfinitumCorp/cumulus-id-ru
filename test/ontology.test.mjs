@@ -1,0 +1,201 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { OntologyRegistry, OntologyError } from '../tools/ontology.mjs';
+
+function clock() {
+  let n = 0;
+  return () => new Date(Date.UTC(2026, 11, 20, 0, 0, n++)).toISOString();
+}
+const reg = () => new OntologyRegistry({ now: clock() });
+const code = (c) => (e) => e instanceof OntologyError && e.code === c;
+
+const person = {
+  name: 'Person', primaryKey: 'id', tags: ['b', 'a', 'a'],
+  properties: { id: { type: 'string', required: true }, age: 'integer', kind: { type: 'enum', values: ['x', 'y'] }, at: 'timestamp' },
+};
+
+test('object type: registered with version 1, normalised and frozen', () => {
+  const r = reg();
+  const t = r.registerObjectType(person);
+  assert.equal(t.version, 1);
+  assert.deepEqual(t.tags, ['a', 'b']);
+  assert.equal(t.properties.id.required, true);
+  assert.equal(t.properties.age.type, 'integer');
+  assert.ok(Object.isFrozen(t) && Object.isFrozen(t.properties.age));
+  assert.deepEqual(r.history.map((h) => [h.kind, h.name, h.version, h.change]), [['objectType', 'Person', 1, 'created']]);
+});
+
+test('object type: invalid definitions are refused', () => {
+  const r = reg();
+  assert.throws(() => r.registerObjectType({ ...person, name: 'person' }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, primaryKey: 'nope' }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, primaryKey: 'at' }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, properties: { id: 'string', x: 'blob' } }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, properties: { id: 'string', e: { type: 'enum', values: [] } } }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, tags: ['Bad Tag'] }), code('invalid_definition'));
+  assert.throws(() => r.registerObjectType({ ...person, metadata: { x: {} } }), code('invalid_definition'));
+});
+
+test('object type: secret material is never part of the schema', () => {
+  const r = reg();
+  for (const n of ['password', 'totpSecret', 'privateKey', 'refreshToken', 'apiKey', 'signingKey']) {
+    assert.throws(() => r.registerObjectType({ ...person, properties: { id: 'string', [n]: 'string' } }), code('secret_property'), n);
+  }
+  assert.throws(() => r.registerObjectType({ ...person, properties: { id: 'string', blob: { type: 'string', classification: 'secret' } } }), code('secret_property'));
+});
+
+test('object type: identical re-registration is a no-op, a change bumps the version', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  assert.equal(r.registerObjectType(person).version, 1);
+  const t2 = r.registerObjectType({ ...person, properties: { ...person.properties, nick: 'string' } });
+  assert.equal(t2.version, 2);
+  assert.equal(t2.createdAt, r.getObjectType('Person').createdAt);
+  assert.deepEqual(r.history.map((h) => h.version), [1, 2]);
+  assert.throws(() => r.registerObjectType({ ...person, primaryKey: 'age', properties: { ...person.properties, age: { type: 'integer', required: true } } }), code('incompatible_change'));
+});
+
+test('object type: breaking changes are refused while objects exist', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: 'p1', kind: 'x' });
+  const { age, ...noAge } = person.properties;
+  assert.throws(() => r.registerObjectType({ ...person, properties: noAge }), code('incompatible_change'));
+  assert.throws(() => r.registerObjectType({ ...person, properties: { ...person.properties, age: 'string' } }), code('incompatible_change'));
+  assert.throws(() => r.registerObjectType({ ...person, properties: { ...person.properties, age: { type: 'integer', required: true } } }), code('incompatible_change'));
+  assert.throws(() => r.registerObjectType({ ...person, properties: { ...person.properties, kind: { type: 'enum', values: ['y'] } } }), code('incompatible_change'));
+  assert.equal(r.registerObjectType({ ...person, properties: { ...person.properties, kind: { type: 'enum', values: ['x', 'y', 'z'] } } }).version, 2);
+});
+
+test('object type: deprecation is versioned and blocks new links and metrics', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  assert.throws(() => r.deprecateObjectType('Person', ' '), code('invalid_definition'));
+  const d = r.deprecateObjectType('Person', 'replaced by Identity');
+  assert.equal(d.version, 2);
+  assert.equal(d.deprecated.reason, 'replaced by Identity');
+  assert.throws(() => r.registerLinkType({ name: 'P-P', sourceType: 'Person', targetType: 'Person' }), code('deprecated'));
+  assert.throws(() => r.registerMetric({ name: 'people', objectType: 'Person', aggregation: 'count' }), code('deprecated'));
+  // A later schema change keeps the deprecation.
+  assert.ok(r.registerObjectType({ ...person, properties: { ...person.properties, nick: 'string' } }).deprecated);
+});
+
+test('writes: objects are validated against the schema', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  assert.throws(() => r.putObject('Person', { age: 3 }), code('invalid_object'));
+  assert.throws(() => r.putObject('Person', { id: 'p', age: 1.5 }), code('invalid_object'));
+  assert.throws(() => r.putObject('Person', { id: 'p', kind: 'z' }), code('invalid_object'));
+  assert.throws(() => r.putObject('Person', { id: 'p', at: '2026-13-45' }), code('invalid_object'));
+  assert.throws(() => r.putObject('Person', { id: 'p', extra: 1 }), code('invalid_object'));
+  assert.throws(() => r.putObject('Nope', { id: 'p' }), code('not_found'));
+  const o = r.putObject('Person', { id: 'p', age: 4, at: '2026-12-20T10:00:00+03:00', kind: null });
+  assert.deepEqual(r.getObject('Person', 'p'), { id: 'p', age: 4, at: '2026-12-20T10:00:00+03:00' });
+  assert.ok(Object.isFrozen(o));
+  assert.equal(r.getObject('Person', 'q'), null);
+});
+
+test('links: type constraints, existence and duplicates', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.registerObjectType({ name: 'Pet', primaryKey: 'id', properties: { id: 'string' } });
+  assert.throws(() => r.registerLinkType({ name: 'owns', sourceType: 'Person', targetType: 'Ghost' }), code('invalid_definition'));
+  assert.throws(() => r.registerLinkType({ name: 'owns', sourceType: 'Person', targetType: 'Pet', cardinality: 'some' }), code('invalid_definition'));
+  const lt = r.registerLinkType({ name: 'owns', sourceType: 'Person', targetType: 'Pet' });
+  assert.equal(lt.cardinality, 'many-to-many');
+  assert.equal(lt.directional, true);
+  assert.throws(() => r.registerLinkType({ name: 'owns', sourceType: 'Pet', targetType: 'Person' }), code('incompatible_change'));
+  r.putObject('Person', { id: 'p1' });
+  r.putObject('Pet', { id: 'd1' });
+  assert.throws(() => r.link('owns', 'd1', 'p1'), code('not_found'));
+  r.link('owns', 'p1', 'd1');
+  assert.throws(() => r.link('owns', 'p1', 'd1'), code('duplicate_link'));
+  r.unlink('owns', 'p1', 'd1');
+  assert.throws(() => r.unlink('owns', 'p1', 'd1'), code('not_found'));
+});
+
+test('links: cardinality is enforced for every kind', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'A', primaryKey: 'id', properties: { id: 'string' } });
+  r.registerObjectType({ name: 'B', primaryKey: 'id', properties: { id: 'string' } });
+  for (const id of ['a1', 'a2']) r.putObject('A', { id });
+  for (const id of ['b1', 'b2']) r.putObject('B', { id });
+  const cases = {
+    'one-to-one': [false, false, false],
+    'one-to-many': [true, false, false],
+    'many-to-one': [false, true, false],
+    'many-to-many': [true, true, true],
+  };
+  for (const [card, [aMany, bMany, both]] of Object.entries(cases)) {
+    const n = `l-${card}`;
+    r.registerLinkType({ name: n, sourceType: 'A', targetType: 'B', cardinality: card });
+    r.link(n, 'a1', 'b1');
+    const ok = (fn, allowed) => (allowed ? fn() : assert.throws(fn, code('cardinality'), card));
+    ok(() => r.link(n, 'a1', 'b2'), aMany); // a1 gets a second target
+    ok(() => r.link(n, 'a2', 'b1'), bMany); // b1 gets a second source
+    if (both) r.link(n, 'a2', 'b2');
+  }
+  // Tightening a link type's cardinality must still fit the stored links.
+  assert.throws(() => r.registerLinkType({ name: 'l-many-to-many', sourceType: 'A', targetType: 'B', cardinality: 'one-to-one' }), code('cardinality'));
+  assert.equal(r.getLinkType('l-many-to-many').version, 1);
+});
+
+test('links: deleting an object removes its links', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'A', primaryKey: 'id', properties: { id: 'string' } });
+  r.registerLinkType({ name: 'self', sourceType: 'A', targetType: 'A' });
+  for (const id of ['x', 'y', 'z']) r.putObject('A', { id });
+  r.link('self', 'x', 'y');
+  r.link('self', 'y', 'z');
+  r.link('self', 'z', 'x');
+  assert.equal(r.deleteObject('A', 'y'), 2);
+  assert.deepEqual(r.listLinks('self').map((e) => [e.source, e.target]), [['z', 'x']]);
+  assert.throws(() => r.deleteObject('A', 'y'), code('not_found'));
+});
+
+test('metrics: definitions are validated and versioned', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  assert.throws(() => r.registerMetric({ name: 'Bad-Name', objectType: 'Person', aggregation: 'count' }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Ghost', aggregation: 'count' }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'median' }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'sum', property: 'kind' }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'count', property: 'age' }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'count', filter: [{ property: 'kind', op: 'eq', value: 'q' }] }), code('invalid_object'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'count', filter: [{ property: 'nope', op: 'eq', value: 1 }] }), code('invalid_definition'));
+  assert.throws(() => r.registerMetric({ name: 'm', objectType: 'Person', aggregation: 'count', filter: [{ property: 'age', op: 'like', value: 1 }] }), code('invalid_definition'));
+  const m = r.registerMetric({ name: 'xs', objectType: 'Person', aggregation: 'count', filter: [{ property: 'kind', op: 'eq', value: 'x' }] });
+  assert.equal(m.version, 1);
+  // One canonical computation per name: changing it is a new version, not a second metric.
+  assert.equal(r.registerMetric({ name: 'xs', objectType: 'Person', aggregation: 'count', filter: [{ property: 'kind', op: 'in', value: ['x'] }] }).version, 2);
+  assert.equal(r.metrics.size, 1);
+});
+
+test('metrics: computed with filters and group-by', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  const rows = [
+    { id: '1', age: 10, kind: 'x', at: '2026-12-20T09:00:00Z' },
+    { id: '2', age: 20, kind: 'x', at: '2026-12-20T12:00:00+03:00' },
+    { id: '3', age: 40, kind: 'y', at: '2026-12-20T08:00:00Z' },
+    { id: '4', kind: 'y' },
+  ];
+  for (const o of rows) r.putObject('Person', o);
+  r.registerMetric({ name: 'people', objectType: 'Person', aggregation: 'count' });
+  r.registerMetric({ name: 'total_age', objectType: 'Person', aggregation: 'sum', property: 'age' });
+  r.registerMetric({ name: 'mean_age', objectType: 'Person', aggregation: 'avg', property: 'age' });
+  r.registerMetric({ name: 'latest', objectType: 'Person', aggregation: 'max', property: 'at' });
+  r.registerMetric({ name: 'kinds', objectType: 'Person', aggregation: 'count_distinct', property: 'kind' });
+  r.registerMetric({ name: 'adults', objectType: 'Person', aggregation: 'count', filter: [{ property: 'age', op: 'gte', value: 18 }] });
+  assert.deepEqual(r.computeMetric('people'), [{ group: {}, value: 4 }]);
+  assert.deepEqual(r.computeMetric('total_age'), [{ group: {}, value: 70 }]);
+  assert.deepEqual(r.computeMetric('mean_age', { groupBy: ['kind'] }), [{ group: { kind: 'x' }, value: 15 }, { group: { kind: 'y' }, value: 40 }]);
+  // 12:00+03:00 is 09:00Z, so the latest instant is 09:00Z (row 1 wins the tie by order).
+  assert.deepEqual(r.computeMetric('latest'), [{ group: {}, value: '2026-12-20T09:00:00Z' }]);
+  assert.deepEqual(r.computeMetric('kinds'), [{ group: {}, value: 2 }]);
+  assert.deepEqual(r.computeMetric('adults'), [{ group: {}, value: 2 }]);
+  assert.deepEqual(r.computeMetric('adults', { filter: [{ property: 'kind', op: 'eq', value: 'x' }] }), [{ group: {}, value: 1 }]);
+  assert.deepEqual(r.computeMetric('people', { filter: [{ property: 'at', op: 'lt', value: '2026-12-20T08:30:00Z' }] }), [{ group: {}, value: 1 }]);
+  assert.throws(() => r.computeMetric('people', { groupBy: ['nope'] }), code('invalid_query'));
+  assert.throws(() => r.computeMetric('ghost'), code('not_found'));
+});

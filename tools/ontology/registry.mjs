@@ -1,0 +1,437 @@
+// Ontology registry: typed Object Types, Link Types and governed Metric
+// definitions (Unity Catalog / Unity Ontology style), plus validated object
+// and link writes and metric evaluation over the stored objects.
+// Zero dependencies; Node >= 20.
+
+const TYPE_NAME = /^[A-Z][A-Za-z0-9]{0,63}$/;
+const PROP_NAME = /^[a-z][A-Za-z0-9_]{0,63}$/;
+const LINK_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
+const METRIC_NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const TAG = /^[a-z0-9][a-z0-9:_.-]{0,63}$/;
+const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+// The ontology describes secrets; it never stores them. A property whose
+// name looks like secret material is refused on every object type.
+const SECRET_NAME = /(password|passwd|passphrase|secret|private_?key|privkey|token|mnemonic|seed_?phrase|otp_?seed|signing_?key|api_?key)/i;
+
+export const PROPERTY_TYPES = Object.freeze(['string', 'integer', 'number', 'boolean', 'timestamp', 'enum']);
+export const CARDINALITIES = Object.freeze(['one-to-one', 'one-to-many', 'many-to-one', 'many-to-many']);
+export const AGGREGATIONS = Object.freeze(['count', 'count_distinct', 'sum', 'avg', 'min', 'max']);
+export const FILTER_OPS = Object.freeze(['eq', 'ne', 'in', 'gt', 'gte', 'lt', 'lte', 'exists']);
+
+export class OntologyError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'OntologyError';
+    this.code = code;
+  }
+}
+
+const fail = (code, msg) => { throw new OntologyError(code, msg); };
+
+function deepFreeze(o) {
+  if (o && typeof o === 'object' && !Object.isFrozen(o)) {
+    Object.freeze(o);
+    for (const v of Object.values(o)) deepFreeze(v);
+  }
+  return o;
+}
+
+const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+
+// Canonical JSON (sorted keys) so equal definitions compare equal.
+export function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().filter((k) => v[k] !== undefined)
+      .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+
+function plainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function normTags(tags, where) {
+  if (tags === undefined) return [];
+  if (!Array.isArray(tags)) fail('invalid_definition', `${where}: tags must be an array`);
+  for (const t of tags) if (typeof t !== 'string' || !TAG.test(t)) fail('invalid_definition', `${where}: bad tag ${JSON.stringify(t)}`);
+  return [...new Set(tags)].sort();
+}
+
+function normMetadata(m, where) {
+  if (m === undefined) return {};
+  if (!plainObject(m)) fail('invalid_definition', `${where}: metadata must be an object`);
+  for (const [k, v] of Object.entries(m)) {
+    if (!['string', 'number', 'boolean'].includes(typeof v)) fail('invalid_definition', `${where}: metadata.${k} must be a string, number or boolean`);
+  }
+  return clone(m);
+}
+
+function normProperty(typeName, name, p) {
+  const where = `${typeName}.${name}`;
+  if (!PROP_NAME.test(name)) fail('invalid_definition', `${where}: property names are camelCase identifiers`);
+  if (SECRET_NAME.test(name)) fail('secret_property', `${where}: the ontology must not hold secret material`);
+  if (typeof p === 'string') p = { type: p };
+  if (!plainObject(p)) fail('invalid_definition', `${where}: property must be a type name or an object`);
+  if (!PROPERTY_TYPES.includes(p.type)) fail('invalid_definition', `${where}: unknown type ${JSON.stringify(p.type)}`);
+  if (p.classification === 'secret') fail('secret_property', `${where}: properties classified secret are not allowed`);
+  const out = { type: p.type, required: p.required === true };
+  if (p.type === 'enum') {
+    if (!Array.isArray(p.values) || p.values.length === 0 || !p.values.every((v) => typeof v === 'string')) {
+      fail('invalid_definition', `${where}: enum needs a non-empty list of string values`);
+    }
+    out.values = [...new Set(p.values)];
+  } else if (p.values !== undefined) fail('invalid_definition', `${where}: values only apply to enum`);
+  if (p.description !== undefined) out.description = String(p.description);
+  if (p.classification !== undefined) {
+    if (!['public', 'internal', 'personal'].includes(p.classification)) fail('invalid_definition', `${where}: classification must be public, internal or personal`);
+    out.classification = p.classification;
+  }
+  return out;
+}
+
+function checkValue(where, prop, v) {
+  switch (prop.type) {
+    case 'string': if (typeof v !== 'string') fail('invalid_object', `${where}: expected string`); break;
+    case 'integer': if (!Number.isSafeInteger(v)) fail('invalid_object', `${where}: expected integer`); break;
+    case 'number': if (typeof v !== 'number' || !Number.isFinite(v)) fail('invalid_object', `${where}: expected finite number`); break;
+    case 'boolean': if (typeof v !== 'boolean') fail('invalid_object', `${where}: expected boolean`); break;
+    case 'timestamp':
+      if (typeof v !== 'string' || !ISO_TS.test(v) || Number.isNaN(Date.parse(v))) fail('invalid_object', `${where}: expected ISO-8601 timestamp`);
+      break;
+    case 'enum': if (!prop.values.includes(v)) fail('invalid_object', `${where}: expected one of ${prop.values.join(', ')}`); break;
+    default: fail('invalid_object', `${where}: unknown type`);
+  }
+}
+
+function cmp(a, b) {
+  if (typeof a === 'string' && typeof b === 'string') {
+    if (ISO_TS.test(a) && ISO_TS.test(b)) return Date.parse(a) - Date.parse(b);
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  return a - b;
+}
+
+function filterMatches(obj, f) {
+  const v = obj[f.property];
+  switch (f.op) {
+    case 'exists': return f.value === false ? v === undefined : v !== undefined;
+    case 'eq': return v === f.value;
+    case 'ne': return v !== f.value;
+    case 'in': return f.value.includes(v);
+    case 'gt': return v !== undefined && cmp(v, f.value) > 0;
+    case 'gte': return v !== undefined && cmp(v, f.value) >= 0;
+    case 'lt': return v !== undefined && cmp(v, f.value) < 0;
+    case 'lte': return v !== undefined && cmp(v, f.value) <= 0;
+    default: return false;
+  }
+}
+
+export class OntologyRegistry {
+  /** @param {{ now?: () => string }} [opts] now() returns an ISO timestamp (injectable for tests). */
+  constructor(opts = {}) {
+    this.now = opts.now || (() => new Date().toISOString());
+    this.objectTypes = new Map();
+    this.linkTypes = new Map();
+    this.metrics = new Map();
+    this.history = []; // { kind, name, version, at, change }
+    this.objects = new Map(); // type -> Map<pk, object>
+    this.links = new Map(); // linkType -> Map<"src\u0000tgt", {source, target, createdAt}>
+  }
+
+  #record(kind, name, version, change) {
+    this.history.push(deepFreeze({ kind, name, version, at: this.now(), change }));
+  }
+
+  #upsert(map, kind, name, body) {
+    const prev = map.get(name);
+    if (prev) {
+      const { version, createdAt, updatedAt, ...prevBody } = prev;
+      if (canonicalJson(prevBody) === canonicalJson(body)) return prev;
+      const def = deepFreeze({ ...body, version: version + 1, createdAt, updatedAt: this.now() });
+      map.set(name, def);
+      this.#record(kind, name, def.version, 'updated');
+      return def;
+    }
+    const at = this.now();
+    const def = deepFreeze({ ...body, version: 1, createdAt: at, updatedAt: at });
+    map.set(name, def);
+    this.#record(kind, name, 1, 'created');
+    return def;
+  }
+
+  // ---- Object Types -------------------------------------------------------
+
+  registerObjectType(input) {
+    if (!plainObject(input)) fail('invalid_definition', 'object type must be an object');
+    const { name, primaryKey } = input;
+    if (typeof name !== 'string' || !TYPE_NAME.test(name)) fail('invalid_definition', `object type name must be PascalCase: ${JSON.stringify(name)}`);
+    if (!plainObject(input.properties) || Object.keys(input.properties).length === 0) fail('invalid_definition', `${name}: properties are required`);
+    const properties = {};
+    for (const k of Object.keys(input.properties).sort()) properties[k] = normProperty(name, k, input.properties[k]);
+    const pk = properties[primaryKey];
+    if (!pk) fail('invalid_definition', `${name}: primaryKey ${JSON.stringify(primaryKey)} is not a property`);
+    if (pk.type !== 'string' && pk.type !== 'integer') fail('invalid_definition', `${name}: primary key must be string or integer`);
+    pk.required = true;
+    const prev = this.objectTypes.get(name);
+    if (prev) {
+      if (prev.primaryKey !== primaryKey) fail('incompatible_change', `${name}: the primary key cannot change`);
+      const stored = this.objects.get(name);
+      for (const [k, p] of Object.entries(prev.properties)) {
+        const np = properties[k];
+        if (stored.size && (!np || np.type !== p.type)) fail('incompatible_change', `${name}.${k}: cannot drop or retype a property while objects exist`);
+      }
+      if (stored.size) {
+        for (const [k, p] of Object.entries(properties)) {
+          if (p.required && !prev.properties[k]?.required) {
+            for (const o of stored.values()) if (o[k] === undefined) fail('incompatible_change', `${name}.${k}: stored objects lack this newly required property`);
+          }
+          if (p.type === 'enum' && prev.properties[k]?.type === 'enum') {
+            for (const o of stored.values()) if (o[k] !== undefined && !p.values.includes(o[k])) fail('incompatible_change', `${name}.${k}: stored value ${o[k]} would leave the enum`);
+          }
+        }
+      }
+    }
+    const body = {
+      name,
+      primaryKey,
+      description: input.description === undefined ? undefined : String(input.description),
+      properties,
+      tags: normTags(input.tags, name),
+      metadata: normMetadata(input.metadata, name),
+      deprecated: prev?.deprecated,
+    };
+    const def = this.#upsert(this.objectTypes, 'objectType', name, body);
+    if (!this.objects.has(name)) this.objects.set(name, new Map());
+    return def;
+  }
+
+  getObjectType(name) {
+    return this.objectTypes.get(name) || fail('not_found', `object type not found: ${name}`);
+  }
+
+  deprecateObjectType(name, reason) {
+    const t = this.getObjectType(name);
+    if (typeof reason !== 'string' || !reason.trim()) fail('invalid_definition', 'deprecation needs a reason');
+    const { version, createdAt, updatedAt, ...body } = t;
+    return this.#upsert(this.objectTypes, 'objectType', name, { ...clone(body), deprecated: { reason, at: this.now() } });
+  }
+
+  // ---- Link Types ---------------------------------------------------------
+
+  registerLinkType(input) {
+    if (!plainObject(input)) fail('invalid_definition', 'link type must be an object');
+    const { name, sourceType, targetType } = input;
+    if (typeof name !== 'string' || !LINK_NAME.test(name)) fail('invalid_definition', `bad link type name: ${JSON.stringify(name)}`);
+    for (const t of [sourceType, targetType]) {
+      const ot = this.objectTypes.get(t) || fail('invalid_definition', `${name}: unknown object type ${JSON.stringify(t)}`);
+      if (ot.deprecated) fail('deprecated', `${name}: object type ${t} is deprecated`);
+    }
+    const cardinality = input.cardinality ?? 'many-to-many';
+    if (!CARDINALITIES.includes(cardinality)) fail('invalid_definition', `${name}: cardinality must be one of ${CARDINALITIES.join(', ')}`);
+    const prev = this.linkTypes.get(name);
+    if (prev && (prev.sourceType !== sourceType || prev.targetType !== targetType)) fail('incompatible_change', `${name}: source and target types cannot change`);
+    const body = {
+      name,
+      sourceType,
+      targetType,
+      cardinality,
+      directional: input.directional !== false,
+      description: input.description === undefined ? undefined : String(input.description),
+      tags: normTags(input.tags, name),
+    };
+    if (prev && this.links.get(name)?.size && prev.cardinality !== cardinality) {
+      // Tightening cardinality must still hold for the links already stored.
+      const probe = { ...body };
+      this.#checkCardinality(probe, [...this.links.get(name).values()]);
+    }
+    const def = this.#upsert(this.linkTypes, 'linkType', name, body);
+    if (!this.links.has(name)) this.links.set(name, new Map());
+    return def;
+  }
+
+  getLinkType(name) {
+    return this.linkTypes.get(name) || fail('not_found', `link type not found: ${name}`);
+  }
+
+  #checkCardinality(lt, edges) {
+    const srcOnce = lt.cardinality === 'one-to-one' || lt.cardinality === 'many-to-one';
+    const tgtOnce = lt.cardinality === 'one-to-one' || lt.cardinality === 'one-to-many';
+    const s = new Set(), t = new Set();
+    for (const e of edges) {
+      if (srcOnce) { if (s.has(e.source)) fail('cardinality', `${lt.name} (${lt.cardinality}): ${lt.sourceType} ${e.source} already has a ${lt.targetType}`); s.add(e.source); }
+      if (tgtOnce) { if (t.has(e.target)) fail('cardinality', `${lt.name} (${lt.cardinality}): ${lt.targetType} ${e.target} already has a ${lt.sourceType}`); t.add(e.target); }
+    }
+  }
+
+  // ---- Metrics ------------------------------------------------------------
+
+  registerMetric(input) {
+    if (!plainObject(input)) fail('invalid_definition', 'metric must be an object');
+    const { name, objectType, aggregation } = input;
+    if (typeof name !== 'string' || !METRIC_NAME.test(name)) fail('invalid_definition', `metric names are snake_case: ${JSON.stringify(name)}`);
+    const ot = this.objectTypes.get(objectType) || fail('invalid_definition', `${name}: unknown object type ${JSON.stringify(objectType)}`);
+    if (ot.deprecated) fail('deprecated', `${name}: object type ${objectType} is deprecated`);
+    if (!AGGREGATIONS.includes(aggregation)) fail('invalid_definition', `${name}: aggregation must be one of ${AGGREGATIONS.join(', ')}`);
+    let property;
+    if (aggregation !== 'count') {
+      property = input.property;
+      const p = ot.properties[property] || fail('invalid_definition', `${name}: ${objectType} has no property ${JSON.stringify(property)}`);
+      if (['sum', 'avg'].includes(aggregation) && !['integer', 'number'].includes(p.type)) fail('invalid_definition', `${name}: ${aggregation} needs a numeric property`);
+      if (['min', 'max'].includes(aggregation) && !['integer', 'number', 'timestamp'].includes(p.type)) fail('invalid_definition', `${name}: ${aggregation} needs a numeric or timestamp property`);
+    } else if (input.property !== undefined) fail('invalid_definition', `${name}: count takes no property`);
+    const filter = this.#normFilter(name, ot, input.filter);
+    const body = {
+      name,
+      description: input.description === undefined ? undefined : String(input.description),
+      objectType,
+      aggregation,
+      property,
+      filter,
+      unit: input.unit === undefined ? undefined : String(input.unit),
+      tags: normTags(input.tags, name),
+    };
+    return this.#upsert(this.metrics, 'metric', name, body);
+  }
+
+  #normFilter(where, ot, filter) {
+    if (filter === undefined) return [];
+    if (!Array.isArray(filter)) fail('invalid_definition', `${where}: filter must be an array`);
+    return filter.map((f) => {
+      if (!plainObject(f)) fail('invalid_definition', `${where}: each filter is an object`);
+      const p = ot.properties[f.property] || fail('invalid_definition', `${where}: ${ot.name} has no property ${JSON.stringify(f.property)}`);
+      if (!FILTER_OPS.includes(f.op)) fail('invalid_definition', `${where}: unknown filter op ${JSON.stringify(f.op)}`);
+      if (f.op === 'exists') {
+        if (f.value !== undefined && typeof f.value !== 'boolean') fail('invalid_definition', `${where}: exists takes true/false`);
+        return { property: f.property, op: 'exists', value: f.value !== false };
+      }
+      const vals = f.op === 'in' ? f.value : [f.value];
+      if (!Array.isArray(vals) || vals.length === 0) fail('invalid_definition', `${where}: in needs a non-empty array`);
+      for (const v of vals) checkValue(`${where}: filter ${f.property}`, p, v);
+      if (['gt', 'gte', 'lt', 'lte'].includes(f.op) && !['integer', 'number', 'timestamp', 'string'].includes(p.type)) fail('invalid_definition', `${where}: ${f.op} needs an ordered property`);
+      return { property: f.property, op: f.op, value: clone(f.value) };
+    });
+  }
+
+  getMetric(name) {
+    return this.metrics.get(name) || fail('not_found', `metric not found: ${name}`);
+  }
+
+  /**
+   * Evaluate a governed metric. groupBy names properties of the metric's
+   * object type; the result is [{ group: {...}, value }] sorted by group.
+   * extraFilter narrows (never widens) the canonical filter.
+   */
+  computeMetric(name, { groupBy = [], filter } = {}) {
+    const m = this.getMetric(name);
+    const ot = this.getObjectType(m.objectType);
+    for (const g of groupBy) if (!ot.properties[g]) fail('invalid_query', `${name}: cannot group by unknown property ${g}`);
+    const filters = [...m.filter, ...this.#normFilter(name, ot, filter)];
+    const groups = new Map();
+    for (const o of this.objects.get(m.objectType).values()) {
+      if (!filters.every((f) => filterMatches(o, f))) continue;
+      const key = groupBy.map((g) => o[g] ?? null);
+      const k = JSON.stringify(key);
+      if (!groups.has(k)) groups.set(k, { key, rows: [] });
+      groups.get(k).rows.push(o);
+    }
+    if (groupBy.length === 0 && groups.size === 0) groups.set('[]', { key: [], rows: [] });
+    const out = [];
+    for (const { key, rows } of groups.values()) {
+      out.push({ group: Object.fromEntries(groupBy.map((g, i) => [g, key[i]])), value: aggregate(m, ot, rows) });
+    }
+    return out.sort((a, b) => (JSON.stringify(a.group) < JSON.stringify(b.group) ? -1 : 1));
+  }
+
+  // ---- Objects ------------------------------------------------------------
+
+  validateObject(typeName, obj) {
+    const ot = this.getObjectType(typeName);
+    if (!plainObject(obj)) fail('invalid_object', `${typeName}: object expected`);
+    for (const k of Object.keys(obj)) if (!ot.properties[k]) fail('invalid_object', `${typeName}.${k}: not in schema v${ot.version}`);
+    for (const [k, p] of Object.entries(ot.properties)) {
+      if (obj[k] === undefined || obj[k] === null) {
+        if (p.required) fail('invalid_object', `${typeName}.${k}: required`);
+        continue;
+      }
+      checkValue(`${typeName}.${k}`, p, obj[k]);
+    }
+    return ot;
+  }
+
+  putObject(typeName, obj) {
+    const ot = this.validateObject(typeName, obj);
+    const stored = deepFreeze(Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== null && v !== undefined)));
+    this.objects.get(typeName).set(stored[ot.primaryKey], stored);
+    return stored;
+  }
+
+  getObject(typeName, id) {
+    this.getObjectType(typeName);
+    return this.objects.get(typeName).get(id) ?? null;
+  }
+
+  listObjects(typeName) {
+    this.getObjectType(typeName);
+    return [...this.objects.get(typeName).values()];
+  }
+
+  /** Delete an object and every link touching it. Returns the removed link count. */
+  deleteObject(typeName, id) {
+    this.getObjectType(typeName);
+    if (!this.objects.get(typeName).delete(id)) fail('not_found', `${typeName} ${id} not found`);
+    let removed = 0;
+    for (const [ln, edges] of this.links) {
+      const lt = this.linkTypes.get(ln);
+      for (const [k, e] of edges) {
+        if ((lt.sourceType === typeName && e.source === id) || (lt.targetType === typeName && e.target === id)) { edges.delete(k); removed++; }
+      }
+    }
+    return removed;
+  }
+
+  // ---- Links --------------------------------------------------------------
+
+  link(linkTypeName, source, target) {
+    const lt = this.getLinkType(linkTypeName);
+    if (!this.objects.get(lt.sourceType).has(source)) fail('not_found', `${linkTypeName}: ${lt.sourceType} ${source} not found`);
+    if (!this.objects.get(lt.targetType).has(target)) fail('not_found', `${linkTypeName}: ${lt.targetType} ${target} not found`);
+    const edges = this.links.get(linkTypeName);
+    const k = JSON.stringify([source, target]);
+    if (edges.has(k)) fail('duplicate_link', `${linkTypeName}: ${source} -> ${target} already exists`);
+    const e = deepFreeze({ source, target, createdAt: this.now() });
+    this.#checkCardinality(lt, [...edges.values(), e]);
+    edges.set(k, e);
+    return e;
+  }
+
+  unlink(linkTypeName, source, target) {
+    this.getLinkType(linkTypeName);
+    if (!this.links.get(linkTypeName).delete(JSON.stringify([source, target]))) fail('not_found', `${linkTypeName}: ${source} -> ${target} not found`);
+  }
+
+  listLinks(linkTypeName) {
+    this.getLinkType(linkTypeName);
+    return [...this.links.get(linkTypeName).values()];
+  }
+}
+
+function aggregate(m, ot, rows) {
+  if (m.aggregation === 'count') return rows.length;
+  const vals = rows.map((r) => r[m.property]).filter((v) => v !== undefined);
+  if (m.aggregation === 'count_distinct') return new Set(vals).size;
+  if (vals.length === 0) return m.aggregation === 'sum' ? 0 : null;
+  switch (m.aggregation) {
+    case 'sum': return vals.reduce((a, b) => a + b, 0);
+    case 'avg': return vals.reduce((a, b) => a + b, 0) / vals.length;
+    case 'min': return vals.reduce((a, b) => (cmpTyped(ot.properties[m.property], a, b) <= 0 ? a : b));
+    case 'max': return vals.reduce((a, b) => (cmpTyped(ot.properties[m.property], a, b) >= 0 ? a : b));
+    default: return null;
+  }
+}
+
+function cmpTyped(p, a, b) {
+  return p.type === 'timestamp' ? Date.parse(a) - Date.parse(b) : a - b;
+}
