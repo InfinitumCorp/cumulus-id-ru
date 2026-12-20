@@ -4,6 +4,11 @@
 # sessions live only on this server. No Claude, no social sign-in, no outside mail or SMS providers.
 # Re-runnable; run again to upgrade (bump SHA).
 set -euo pipefail
+# This script arrives on stdin (`ssh ... 'bash -s' < scripts/setup.sh`). Everything below is one block,
+# closed on the last line: bash reads all of it before running any of it, so a command that reads
+# stdin cannot swallow the steps after it (the run would end early and still exit 0), and a copy cut
+# off on the way does not run at all.
+{
 # infinitum-nexus commit to run (apps/spectre, the code behind id.cumuluscloud.app).
 SHA=2d96081798f33277ac7df1e3ca88f32a57b8c1d7
 HOST=ru-id.cumuluscloud.app
@@ -439,13 +444,15 @@ install_site() {
 }
 
 # HTTP: ACME challenges only, everything else to HTTPS. The redirect names this host rather than
-# repeating the request's Host header, which the client chooses.
+# repeating the request's Host header, which the client chooses. Nothing is logged here: these URLs
+# can carry user data, and the log format that leaves it out belongs to the HTTPS site below.
 install_site default <<EOF
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
     server_tokens off;
+    access_log off;
     location /.well-known/acme-challenge/ { root /var/www/acme; }
     location / { return 301 https://$HOST\$request_uri; }
 }
@@ -477,6 +484,9 @@ fi
 # nginx takes in a whole request body, spilling to disk, before the app sees it, signed in or not.
 # No handler in the pinned app reads over 2 MiB (most stop at 1 MB), so anything larger is refused
 # at once instead of filling the disk the database is on. Re-check on a SHA bump.
+# The access log keeps paths only. nginx's own format records the whole request line and referrer,
+# and OpenID Connect puts user data in query strings (sign-out sends id_token_hint, a signed token
+# about the user). nginx's error log still quotes the request line when a request fails there.
 install_site cumulus-id-russia <<EOF
 map "\$request_method \$request_uri" \$cid_auth_key {
     default "";
@@ -486,6 +496,16 @@ map "\$request_method \$request_uri" \$cid_mfa_key {
     default "";
     "~^POST [^?]*mfa" \$binary_remote_addr;
 }
+map \$request_uri \$cid_log_path {
+    default "-";
+    "~^(?<cid_path>[^?]+)" \$cid_path;
+}
+map \$http_referer \$cid_log_referer {
+    default "-";
+    "~^(?<cid_ref>[^?#]+)" \$cid_ref;
+}
+log_format cid_paths '\$remote_addr - - [\$time_local] "\$request_method \$cid_log_path \$server_protocol" '
+                     '\$status \$body_bytes_sent "\$cid_log_referer" "\$http_user_agent"';
 limit_req_zone \$cid_auth_key zone=cid_auth:10m rate=1r/s;
 limit_req_zone \$cid_mfa_key zone=cid_mfa:10m rate=10r/m;
 server {
@@ -493,6 +513,7 @@ server {
     listen [::]:443 ssl default_server;
     server_name _;
     server_tokens off;
+    access_log /var/log/nginx/access.log cid_paths;
     ssl_reject_handshake on;
     ssl_protocols TLSv1.2 TLSv1.3;
     return 444;
@@ -502,6 +523,7 @@ server {
     listen [::]:443 ssl http2;
     server_name $HOST;
     server_tokens off;
+    access_log /var/log/nginx/access.log cid_paths;
     ssl_certificate     /etc/letsencrypt/live/$HOST/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/$HOST/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -581,3 +603,5 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable --now cumulus-id-cert-check.timer >/dev/null 2>&1
 log "cert: $(sudo openssl x509 -in /etc/letsencrypt/live/$HOST/fullchain.pem -noout -enddate)"
+exit 0
+} </dev/null
