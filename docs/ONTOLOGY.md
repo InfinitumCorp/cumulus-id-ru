@@ -6,9 +6,10 @@ AI agents do not guess. Code: `tools/ontology.mjs` (entry), `tools/ontology/`.
 Zero dependencies, plain Node ESM. Tests: `test/ontology*.test.mjs` (run by CI's
 `node --test test/*.test.mjs ...`).
 
-Status (2026-12-20): registry, object writes, links with cardinality and metric
-evaluation are done. Persistence, lineage, governed actions/policies/audit, the
-query engine (search, traversal) and the agent/HTTP surface are not built yet.
+Status (2026-12-20): registry, object writes, links with cardinality, metric
+evaluation and JSON file persistence are done. Lineage, governed
+actions/policies/audit, the query engine (search, traversal) and the agent/HTTP
+surface are not built yet.
 This layer runs as a library; it is not wired into the pinned `apps/spectre`
 service and stores nothing on the server.
 
@@ -76,15 +77,34 @@ Links: `Identity-has-Account` (one-to-many), `Account-member_of-Organization` (m
 Metrics: `active_sessions` = count of Session where status = active;
 `failed_logins` = count of LoginAttempt where outcome = failure.
 
+## Persistence (`tools/ontology/persistence.mjs`)
+
+`saveOntology(path, registry)` writes one JSON document `{ format, sha256, state }`, where
+`state` is `registry.exportState()` (definitions with versions and timestamps, objects, links,
+schema history) in a stable order and `sha256` is the digest of its canonical JSON. The write is
+atomic and durable: a random, exclusively created (`O_EXCL`) mode-0600 temp file is written,
+fsynced, read back and fully validated, then renamed over the target and the directory fsynced.
+A failed write leaves the previous file untouched and no temp file behind.
+
+`loadOntology(path)` returns `null` when the file does not exist (seed a fresh registry), and
+otherwise refuses with `invalid_snapshot` (or the underlying validation code) unless the digest
+matches **and** `OntologyRegistry.fromState` accepts the state: every definition is re-normalised
+and must equal what was stored, every object re-validated against its schema (so a secret-named
+field cannot be smuggled in), every link re-checked for endpoints, duplicates and cardinality.
+The digest detects corruption, not a deliberate edit (anyone who can write the file can recompute
+it); the re-validation is what keeps an edited file inside the rules. Keep the file off the web
+root and owner-only. `serializeOntology` / `deserializeOntology` do the same in memory.
+
 ## Extending
 
 Add the type, link or metric to `tools/ontology/domain.mjs` (or register it at runtime), then add
 a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `code`:
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
-`invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`.
+`invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
+`write_failed`.
 
 ## Still to build
 
-Persistence (JSON file, atomic write), lineage graph and impact analysis, Action Types
+Lineage graph and impact analysis, Action Types
 (`revoke_session`, `grant_role`, `disable_account`) with RBAC/ABAC, preconditions, dry-run and a
 hash-chained audit log, search and link traversal, and an agent surface (tool descriptors / HTTP).
