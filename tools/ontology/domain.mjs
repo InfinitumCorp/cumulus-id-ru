@@ -92,3 +92,97 @@ export function seedDomain(registry) {
   for (const m of DOMAIN_METRICS) registry.registerMetric(m);
   return registry;
 }
+
+// Object-level lineage for the seeded domain. The deployed app keeps its data
+// in the Postgres database named in scripts/setup.sh (DATABASE_URL ...
+// /cumulus_id). Table- and column-level edges are added when the app's
+// schema is mapped; nothing more specific is claimed here.
+export const DOMAIN_LINEAGE_SOURCE = 'source:postgres.cumulus_id';
+
+export function seedDomainLineage(registry, { actor = 'seed' } = {}) {
+  for (const t of DOMAIN_OBJECT_TYPES) {
+    const key = JSON.stringify([DOMAIN_LINEAGE_SOURCE, `object:${t.name}`]);
+    if (registry.lineage.edges.has(key)) continue;
+    registry.lineage.addEdge({
+      from: DOMAIN_LINEAGE_SOURCE, to: `object:${t.name}`, actor,
+      description: 'Deployed app database (scripts/setup.sh); table mapping not yet recorded.',
+    });
+  }
+  return registry;
+}
+
+// ---- governed actions (tools/ontology/actions.mjs) -------------------------
+
+export const DOMAIN_ACTION_TYPES = [
+  {
+    name: 'revoke_session', objectType: 'Session', targetParam: 'sessionId',
+    description: 'End one active session now.',
+    parameters: {
+      sessionId: { type: 'objectRef', objectType: 'Session', required: true },
+      reason: { type: 'string', maxLength: 500 },
+    },
+    preconditions: [{ property: 'status', op: 'eq', value: 'active' }],
+    edits: [
+      { op: 'set', property: 'status', value: 'revoked' },
+      { op: 'set', property: 'revokedAt', value: { now: true } },
+    ],
+  },
+  {
+    name: 'grant_role', objectType: 'Account', targetParam: 'accountId',
+    description: 'Give an active account a role. Nobody can grant a role to their own account.',
+    parameters: {
+      accountId: { type: 'objectRef', objectType: 'Account', required: true },
+      roleId: { type: 'objectRef', objectType: 'Role', required: true },
+      reason: { type: 'string', maxLength: 500 },
+    },
+    preconditions: [{ property: 'status', op: 'eq', value: 'active' }],
+    forbidSelf: { attribute: 'accountId' },
+    edits: [{ op: 'link', linkType: 'Account-has-Role', source: 'target', target: { param: 'roleId' } }],
+  },
+  {
+    name: 'disable_account', objectType: 'Account', targetParam: 'accountId',
+    description: 'Disable an account and revoke all of its active sessions.',
+    parameters: {
+      accountId: { type: 'objectRef', objectType: 'Account', required: true },
+      reason: { type: 'string', required: true, maxLength: 500 },
+    },
+    preconditions: [{ property: 'status', op: 'ne', value: 'disabled' }],
+    edits: [
+      { op: 'set', property: 'status', value: 'disabled' },
+      {
+        op: 'setLinked', linkType: 'Account-has-Session', where: [{ property: 'status', op: 'eq', value: 'active' }],
+        set: { status: 'revoked', revokedAt: { now: true } },
+      },
+    ],
+  },
+];
+
+// Roles are permission sets; principals carry roles and attributes
+// (accountId = the signed-in account). Members may revoke only their own
+// sessions; admins hold scope:any_account. Writes to status columns need
+// an explicit column permission.
+export const DOMAIN_POLICY = {
+  roles: {
+    security_admin: [
+      'action:revoke_session', 'action:disable_account', 'scope:any_account', 'read:personal',
+      'write:Account.status', 'write:Session.status', 'write:Session.revokedAt',
+    ],
+    access_admin: ['action:grant_role', 'scope:any_account'],
+    member: ['action:revoke_session', 'write:Session.status', 'write:Session.revokedAt'],
+    agent_readonly: [],
+  },
+  rowRules: [
+    { objectType: 'Session', permission: 'action:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:any_account' },
+    { objectType: 'Account', permission: 'action:*', property: 'id', attribute: 'accountId', unlessPermission: 'scope:any_account' },
+  ],
+  columnRules: [
+    { objectType: 'Account', property: 'status', write: 'write:Account.status' },
+    { objectType: 'Session', property: 'status', write: 'write:Session.status' },
+    { objectType: 'Session', property: 'revokedAt', write: 'write:Session.revokedAt' },
+  ],
+};
+
+export function seedDomainActions(engine) {
+  for (const a of DOMAIN_ACTION_TYPES) engine.registerActionType(a);
+  return engine;
+}

@@ -6,9 +6,10 @@ AI agents do not guess. Code: `tools/ontology.mjs` (entry), `tools/ontology/`.
 Zero dependencies, plain Node ESM. Tests: `test/ontology*.test.mjs` (run by CI's
 `node --test test/*.test.mjs ...`).
 
-Status (2026-12-20): registry, object writes, links with cardinality and metric
-evaluation are done. Persistence, lineage, governed actions/policies/audit, the
-query engine (search, traversal) and the agent/HTTP surface are not built yet.
+Status (2026-12-20): registry, object writes, links with cardinality, metric
+evaluation and JSON file persistence are done. Lineage, governed
+actions/policies/audit, the query engine (search, traversal) and the agent/HTTP
+surface are not built yet.
 This layer runs as a library; it is not wired into the pinned `apps/spectre`
 service and stores nothing on the server.
 
@@ -76,15 +77,155 @@ Links: `Identity-has-Account` (one-to-many), `Account-member_of-Organization` (m
 Metrics: `active_sessions` = count of Session where status = active;
 `failed_logins` = count of LoginAttempt where outcome = failure.
 
+## Persistence (`tools/ontology/persistence.mjs`)
+
+`saveOntology(path, registry)` writes one JSON document `{ format, sha256, state }`, where
+`state` is `registry.exportState()` (definitions with versions and timestamps, objects, links,
+schema history) in a stable order and `sha256` is the digest of its canonical JSON. The write is
+atomic and durable: a random, exclusively created (`O_EXCL`) mode-0600 temp file is written,
+fsynced, read back and fully validated, then renamed over the target and the directory fsynced.
+A failed write leaves the previous file untouched and no temp file behind.
+
+`loadOntology(path)` returns `null` when the file does not exist (seed a fresh registry), and
+otherwise refuses with `invalid_snapshot` (or the underlying validation code) unless the digest
+matches **and** `OntologyRegistry.fromState` accepts the state: every definition is re-normalised
+and must equal what was stored, every object re-validated against its schema (so a secret-named
+field cannot be smuggled in), every link re-checked for endpoints, duplicates and cardinality.
+The digest detects corruption, not a deliberate edit (anyone who can write the file can recompute
+it); the re-validation is what keeps an edited file inside the rules. Keep the file off the web
+root and owner-only. `serializeOntology` / `deserializeOntology` do the same in memory.
+
+## Lineage and impact analysis (`tools/ontology/lineage.mjs`, `registry.lineage`)
+
+Nodes are strings `kind:name[#field]`: `source:` (external dataset/table; `#column` for a
+column), `transform:` (job, view or function), `object:Type[#property]`, `link:LinkType`,
+`metric:name`, `action:name` and `consumer:name` (agent, dashboard, export). Ontology nodes must
+exist in the registry.
+
+`registry.lineage.addEdge({ from, to, actor, description })` records that data flows from
+`from` to `to`, stamped with the registry clock and the actor; `removeEdge` takes it away. Every
+add and remove is also appended to `lineage.log`. Edges are refused when they point into a source,
+out of a consumer, from a node to itself, between a field and its own object, are duplicates, or
+would create a cycle (checked through field and derived edges too).
+
+Edges **into metrics and link types are never recorded by hand**. They are derived live from the
+governed definitions: a metric depends on the rows of its object type and on each property it
+aggregates or filters on; a link type depends on its two object types. When a metric definition
+changes, its lineage changes with it.
+
+Object vs field level: an object node contains its property nodes, so impact from an object (or
+from a table feeding it) reaches every property. A property inherits its object's explicit
+edges (a consumer reading the whole `Session` reads `Session.status`) but not the object's
+row-set dependency (an unfiltered count depends on no single property).
+
+- `impact(node, { maxDepth = 32 })` returns `{ downstream, consumers, metrics, objects, links }`.
+  Each downstream entry has `depth`, the relation of its last hop and one shortest `path`.
+  `consumers` lists the affected agents, dashboards and actions.
+- `provenance(node)` returns `{ upstream, sources }`. It is conservative: an object's upstream
+  includes the sources of its fields.
+- `outgoing(node)` / `incoming(node)` return single-hop neighbours.
+
+Governance: a property cannot be dropped from its object type while a lineage edge or a metric
+still uses it (`incompatible_change`). Lineage is saved in the registry state (`state.lineage`).
+On load, every edge is added again through the same checks, so a dangling or cyclic edge in an
+edited file is refused. Snapshots written before lineage existed still load, with an empty graph.
+
+`seedDomainLineage(registry)` records only what this repo can show: every domain object type comes
+from the deployed Postgres database `source:postgres.cumulus_id`, the one named in
+`scripts/setup.sh`. Table- and column-level edges come later, once the app's schema is mapped.
+
+## Actions, policies and audit (`tools/ontology/actions.mjs`)
+
+`new ActionEngine(registry, { policy, audit })` holds Action Types. An action is bound to one
+Object Type and its target is a required `objectRef` parameter (`targetParam`). Definitions are
+data only. They never contain code.
+
+- **Parameters**: `string` (maxLength up to 1000), `integer`, `number`, `boolean`,
+  `timestamp`, `enum` and `objectRef` (the object must exist). Unknown, missing or mistyped
+  parameters are refused with `invalid_parameters`.
+- **Preconditions**: the same filter clauses metrics use, checked on the target object
+  (`precondition_failed`).
+- **Edits**:
+  - `set`: changes a property of the target.
+  - `setLinked`: changes the objects linked from the target, optionally filtered with `where`.
+  - `link` / `unlink`: the endpoints are `'target'` or `{ param }`.
+  - A value is a literal, `{ param }` or `{ now: true }`.
+  - Types are checked when the action is registered. The primary key cannot be edited.
+- **Versions**: an action's version goes up when its definition changes. Each audit entry
+  records the definition's `actionHash`.
+
+`Policy` (RBAC + ABAC):
+
+- `roles` map role names to permissions. A permission may end in `:*`, and `*` grants
+  everything.
+- `rowRules` require that `object[property]` match the principal's `attributes[attribute]`,
+  unless the principal holds `unlessPermission`. For example, a member may revoke only sessions
+  whose `accountId` is their own.
+- `forbidSelf` on an action refuses a target equal to the principal's own attribute. This is how
+  `grant_role` stops self-grants.
+- `columnRules` name the permission needed to `write` (or `read`) one property. Write rules are
+  checked against every property the plan changes, including cascaded ones.
+- Properties classified `personal` also need `read:personal`. `policy.redact()` removes the
+  properties a reader may not see.
+
+`apply(principal, name, params, { dryRun })` checks these steps in order:
+
+1. Permission.
+2. Parameters.
+3. Target.
+4. Row policy.
+5. Preconditions.
+6. Plan.
+7. Column policy.
+
+It then writes through the registry's own validation (schema, cardinality, duplicates). If one
+write fails, the writes before it are undone. A dry run does the same work, returns
+`{ outcome: 'planned', changes }` and undoes it. A dry run writes no audit entry.
+
+**Audit log** (`AuditLog`):
+
+- Every non-dry attempt by a valid principal is appended as `committed`, `denied`
+  (`policy_denied`) or `rejected`. The error carries the entry in `err.audit`.
+- Each entry has `seq`, `prevHash` and the SHA-256 of its canonical body. Editing, dropping or
+  reordering any entry fails `verify()` (`invalid_audit`). Entries are frozen.
+- `AuditLog.open(path)` keeps one JSON line per entry. The file is mode 0600 and fsynced before
+  an entry is accepted. Opening refuses a file whose chain does not verify or whose last line is
+  incomplete.
+- The audit log is kept separate from the registry snapshot. Action and policy definitions are
+  code (`seedDomainActions`, `DOMAIN_POLICY`), not snapshot state.
+
+Seeded actions:
+
+| Action | Target | Precondition | Edits |
+| --- | --- | --- | --- |
+| `revoke_session` | Session | status active | status revoked, revokedAt now |
+| `grant_role` | Account | status active, not self | link Account-has-Role to `roleId` |
+| `disable_account` | Account | status not disabled | status disabled; active sessions revoked |
+
+`disable_account` requires a `reason`.
+
+Seeded roles:
+
+| Role | Permissions |
+| --- | --- |
+| `security_admin` | Revoke and disable on any account, read personal data, write the status columns |
+| `access_admin` | `grant_role` on any account |
+| `member` | Revoke own sessions only |
+| `agent_readonly` | Nothing |
+
+Lineage `action:` nodes are not yet derived from action definitions. Record them as explicit
+edges for now.
+
 ## Extending
 
 Add the type, link or metric to `tools/ontology/domain.mjs` (or register it at runtime), then add
 a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `code`:
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
-`invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`.
+`invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
+`write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`, `invalid_policy`,
+`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`.
 
 ## Still to build
 
-Persistence (JSON file, atomic write), lineage graph and impact analysis, Action Types
-(`revoke_session`, `grant_role`, `disable_account`) with RBAC/ABAC, preconditions, dry-run and a
-hash-chained audit log, search and link traversal, and an agent surface (tool descriptors / HTTP).
+Search and multi-hop link traversal (query engine), an agent surface (MCP-style tool descriptors /
+HTTP) over queries and actions, and lineage derived from action definitions.

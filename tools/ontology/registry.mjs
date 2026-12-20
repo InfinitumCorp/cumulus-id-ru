@@ -3,6 +3,8 @@
 // and link writes and metric evaluation over the stored objects.
 // Zero dependencies; Node >= 20.
 
+import { LineageGraph, _setErrorClass } from './lineage.mjs';
+
 const TYPE_NAME = /^[A-Z][A-Za-z0-9]{0,63}$/;
 const PROP_NAME = /^[a-z][A-Za-z0-9_]{0,63}$/;
 const LINK_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
@@ -28,6 +30,7 @@ export class OntologyError extends Error {
 }
 
 const fail = (code, msg) => { throw new OntologyError(code, msg); };
+_setErrorClass(OntologyError);
 
 function deepFreeze(o) {
   if (o && typeof o === 'object' && !Object.isFrozen(o)) {
@@ -92,6 +95,9 @@ function normProperty(typeName, name, p) {
   return out;
 }
 
+/** Throws invalid_object unless v fits property definition prop. */
+export function checkPropertyValue(where, prop, v) { checkValue(where, prop, v); }
+
 function checkValue(where, prop, v) {
   switch (prop.type) {
     case 'string': if (typeof v !== 'string') fail('invalid_object', `${where}: expected string`); break;
@@ -114,7 +120,8 @@ function cmp(a, b) {
   return a - b;
 }
 
-function filterMatches(obj, f) {
+/** True if obj satisfies one normalised filter clause (see normalizeFilter). */
+export function filterMatches(obj, f) {
   const v = obj[f.property];
   switch (f.op) {
     case 'exists': return f.value === false ? v === undefined : v !== undefined;
@@ -139,6 +146,7 @@ export class OntologyRegistry {
     this.history = []; // { kind, name, version, at, change }
     this.objects = new Map(); // type -> Map<pk, object>
     this.links = new Map(); // linkType -> Map<"src\u0000tgt", {source, target, createdAt}>
+    this.lineage = new LineageGraph(this);
   }
 
   #record(kind, name, version, change) {
@@ -178,6 +186,14 @@ export class OntologyRegistry {
     const prev = this.objectTypes.get(name);
     if (prev) {
       if (prev.primaryKey !== primaryKey) fail('incompatible_change', `${name}: the primary key cannot change`);
+      for (const k of Object.keys(prev.properties)) {
+        if (!properties[k] && this.lineage.references(name, k)) fail('incompatible_change', `${name}.${k}: lineage edges reference this property; remove them first`);
+        if (!properties[k]) {
+          for (const m of this.metrics.values()) {
+            if (m.objectType === name && (m.property === k || m.filter.some((f) => f.property === k))) fail('incompatible_change', `${name}.${k}: metric ${m.name} uses this property`);
+          }
+        }
+      }
       const stored = this.objects.get(name);
       for (const [k, p] of Object.entries(prev.properties)) {
         const np = properties[k];
@@ -315,6 +331,11 @@ export class OntologyRegistry {
     });
   }
 
+  /** Validate and normalise a filter over an object type's properties. */
+  normalizeFilter(objectTypeName, filter, where = objectTypeName) {
+    return this.#normFilter(where, this.getObjectType(objectTypeName), filter);
+  }
+
   getMetric(name) {
     return this.metrics.get(name) || fail('not_found', `metric not found: ${name}`);
   }
@@ -416,7 +437,122 @@ export class OntologyRegistry {
     this.getLinkType(linkTypeName);
     return [...this.links.get(linkTypeName).values()];
   }
+
+  // ---- State export / import (used by persistence.mjs) --------------------
+
+  /** A plain, JSON-safe copy of every definition, object, link and history entry. */
+  exportState() {
+    const sortBy = (k) => (a, b) => (canonicalJson(a[k]) < canonicalJson(b[k]) ? -1 : canonicalJson(a[k]) > canonicalJson(b[k]) ? 1 : 0);
+    const objects = {};
+    for (const [t, m] of [...this.objects].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const pk = this.objectTypes.get(t).primaryKey;
+      objects[t] = clone([...m.values()].sort(sortBy(pk)));
+    }
+    const links = {};
+    for (const [n, m] of [...this.links].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      links[n] = clone([...m.values()].sort((a, b) => {
+        const ka = canonicalJson([a.source, a.target]), kb = canonicalJson([b.source, b.target]);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      }));
+    }
+    const defs = (m) => clone([...m.values()].sort((a, b) => (a.name < b.name ? -1 : 1)));
+    return {
+      format: STATE_FORMAT,
+      objectTypes: defs(this.objectTypes),
+      linkTypes: defs(this.linkTypes),
+      metrics: defs(this.metrics),
+      objects,
+      links,
+      history: clone(this.history),
+      lineage: this.lineage.exportState(),
+    };
+  }
+
+  /**
+   * Rebuild a registry from exportState() output. Nothing is trusted: every
+   * definition is re-normalised and must match what was stored, every object
+   * is re-validated against its schema, every link re-checked for endpoints,
+   * duplicates and cardinality. Versions, timestamps and history are kept.
+   */
+  static fromState(state, opts = {}) {
+    if (!plainObject(state) || state.format !== STATE_FORMAT) fail('invalid_snapshot', `unsupported ontology state format: ${JSON.stringify(state?.format)}`);
+    const r = new OntologyRegistry(opts);
+    const arr = (v, what) => (Array.isArray(v) ? v : fail('invalid_snapshot', `${what} must be an array`));
+    const meta = (d, what) => {
+      if (!plainObject(d)) fail('invalid_snapshot', `${what} must be an object`);
+      const { version, createdAt, updatedAt, ...body } = d;
+      if (!Number.isSafeInteger(version) || version < 1) fail('invalid_snapshot', `${what}: bad version`);
+      for (const ts of [createdAt, updatedAt]) if (typeof ts !== 'string' || !ISO_TS.test(ts)) fail('invalid_snapshot', `${what}: bad timestamp`);
+      return { version, createdAt, updatedAt, body };
+    };
+    const install = (map, def, m, what) => {
+      const { version, createdAt, updatedAt, ...normalised } = def;
+      if (canonicalJson(normalised) !== canonicalJson(m.body)) fail('invalid_snapshot', `${what}: stored definition is not in canonical form`);
+      map.set(m.body.name, deepFreeze({ ...clone(m.body), version: m.version, createdAt: m.createdAt, updatedAt: m.updatedAt }));
+    };
+    const deprecations = [];
+    for (const d of arr(state.objectTypes, 'objectTypes')) {
+      const m = meta(d, 'object type');
+      const { deprecated, ...body } = m.body;
+      if (r.objectTypes.has(body.name)) fail('invalid_snapshot', `duplicate object type ${body.name}`);
+      if (deprecated !== undefined) {
+        if (!plainObject(deprecated) || typeof deprecated.reason !== 'string' || !deprecated.reason.trim() || typeof deprecated.at !== 'string' || !ISO_TS.test(deprecated.at) || Object.keys(deprecated).length !== 2) {
+          fail('invalid_snapshot', `${body.name}: bad deprecation record`);
+        }
+        deprecations.push([body.name, m]);
+      }
+      install(r.objectTypes, r.registerObjectType(body), { ...m, body }, `object type ${body.name}`);
+    }
+    for (const d of arr(state.linkTypes, 'linkTypes')) {
+      const m = meta(d, 'link type');
+      if (r.linkTypes.has(m.body.name)) fail('invalid_snapshot', `duplicate link type ${m.body.name}`);
+      install(r.linkTypes, r.registerLinkType(m.body), m, `link type ${m.body.name}`);
+    }
+    for (const d of arr(state.metrics, 'metrics')) {
+      const m = meta(d, 'metric');
+      if (r.metrics.has(m.body.name)) fail('invalid_snapshot', `duplicate metric ${m.body.name}`);
+      install(r.metrics, r.registerMetric(m.body), m, `metric ${m.body.name}`);
+    }
+    // Deprecation is applied last so links/metrics recorded before it still load.
+    for (const [name, m] of deprecations) {
+      r.objectTypes.set(name, deepFreeze({ ...clone(m.body), version: m.version, createdAt: m.createdAt, updatedAt: m.updatedAt }));
+    }
+    if (!plainObject(state.objects)) fail('invalid_snapshot', 'objects must be an object');
+    for (const [t, list] of Object.entries(state.objects)) {
+      const ot = r.objectTypes.get(t) || fail('invalid_snapshot', `objects of unknown type ${t}`);
+      for (const o of arr(list, `objects.${t}`)) {
+        if (r.objects.get(t).has(o?.[ot.primaryKey])) fail('invalid_snapshot', `${t}: duplicate primary key ${o[ot.primaryKey]}`);
+        r.putObject(t, o);
+      }
+    }
+    if (!plainObject(state.links)) fail('invalid_snapshot', 'links must be an object');
+    for (const [n, list] of Object.entries(state.links)) {
+      const lt = r.linkTypes.get(n) || fail('invalid_snapshot', `links of unknown type ${n}`);
+      const edges = r.links.get(n);
+      for (const e of arr(list, `links.${n}`)) {
+        if (!plainObject(e) || Object.keys(e).some((k) => !['source', 'target', 'createdAt'].includes(k))) fail('invalid_snapshot', `${n}: bad link record`);
+        if (typeof e.createdAt !== 'string' || !ISO_TS.test(e.createdAt)) fail('invalid_snapshot', `${n}: bad link timestamp`);
+        if (!r.objects.get(lt.sourceType).has(e.source) || !r.objects.get(lt.targetType).has(e.target)) fail('invalid_snapshot', `${n}: dangling link ${e.source} -> ${e.target}`);
+        const k = JSON.stringify([e.source, e.target]);
+        if (edges.has(k)) fail('invalid_snapshot', `${n}: duplicate link ${e.source} -> ${e.target}`);
+        const edge = deepFreeze({ source: e.source, target: e.target, createdAt: e.createdAt });
+        r.#checkCardinality(lt, [...edges.values(), edge]);
+        edges.set(k, edge);
+      }
+    }
+    const history = arr(state.history, 'history');
+    for (const h of history) {
+      if (!plainObject(h) || !['objectType', 'linkType', 'metric'].includes(h.kind) || typeof h.name !== 'string' || !Number.isSafeInteger(h.version)
+        || typeof h.at !== 'string' || !ISO_TS.test(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
+    }
+    r.history = history.map((h) => deepFreeze({ kind: h.kind, name: h.name, version: h.version, at: h.at, change: h.change }));
+    // Snapshots written before lineage existed have no lineage key.
+    r.lineage.importState(state.lineage, (t) => ISO_TS.test(t) && !Number.isNaN(Date.parse(t)));
+    return r;
+  }
 }
+
+export const STATE_FORMAT = 'cumulus-id-ontology/1';
 
 function aggregate(m, ot, rows) {
   if (m.aggregation === 'count') return rows.length;
