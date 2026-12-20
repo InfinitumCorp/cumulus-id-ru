@@ -92,3 +92,21 @@ export function seedDomain(registry) {
   for (const m of DOMAIN_METRICS) registry.registerMetric(m);
   return registry;
 }
+
+// Object-level lineage for the seeded domain. The deployed app keeps its data
+// in the Postgres database named in scripts/setup.sh (DATABASE_URL ...
+// /cumulus_id). Table- and column-level edges are added when the app's
+// schema is mapped; nothing more specific is claimed here.
+export const DOMAIN_LINEAGE_SOURCE = 'source:postgres.cumulus_id';
+
+export function seedDomainLineage(registry, { actor = 'seed' } = {}) {
+  for (const t of DOMAIN_OBJECT_TYPES) {
+    const key = JSON.stringify([DOMAIN_LINEAGE_SOURCE, `object:${t.name}`]);
+    if (registry.lineage.edges.has(key)) continue;
+    registry.lineage.addEdge({
+      from: DOMAIN_LINEAGE_SOURCE, to: `object:${t.name}`, actor,
+      description: 'Deployed app database (scripts/setup.sh); table mapping not yet recorded.',
+    });
+  }
+  return registry;
+}

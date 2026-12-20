@@ -95,16 +95,55 @@ The digest detects corruption, not a deliberate edit (anyone who can write the f
 it); the re-validation is what keeps an edited file inside the rules. Keep the file off the web
 root and owner-only. `serializeOntology` / `deserializeOntology` do the same in memory.
 
+## Lineage and impact analysis (`tools/ontology/lineage.mjs`, `registry.lineage`)
+
+Nodes are strings `kind:name[#field]`: `source:` (external dataset/table; `#column` for a
+column), `transform:` (job, view or function), `object:Type[#property]`, `link:LinkType`,
+`metric:name`, `action:name` and `consumer:name` (agent, dashboard, export). Ontology nodes must
+exist in the registry.
+
+`registry.lineage.addEdge({ from, to, actor, description })` records that data flows from
+`from` to `to`, stamped with the registry clock and the actor; `removeEdge` takes it away. Every
+add and remove is also appended to `lineage.log`. Edges are refused when they point into a source,
+out of a consumer, from a node to itself, between a field and its own object, are duplicates, or
+would create a cycle (checked through field and derived edges too).
+
+Edges **into metrics and link types are never recorded by hand**. They are derived live from the
+governed definitions: a metric depends on the rows of its object type and on each property it
+aggregates or filters on; a link type depends on its two object types. When a metric definition
+changes, its lineage changes with it.
+
+Object vs field level: an object node contains its property nodes, so impact from an object (or
+from a table feeding it) reaches every property. A property inherits its object's explicit
+edges (a consumer reading the whole `Session` reads `Session.status`) but not the object's
+row-set dependency (an unfiltered count depends on no single property).
+
+- `impact(node, { maxDepth = 32 })` returns `{ downstream, consumers, metrics, objects, links }`.
+  Each downstream entry has `depth`, the relation of its last hop and one shortest `path`.
+  `consumers` lists the affected agents, dashboards and actions.
+- `provenance(node)` returns `{ upstream, sources }`. It is conservative: an object's upstream
+  includes the sources of its fields.
+- `outgoing(node)` / `incoming(node)` return single-hop neighbours.
+
+Governance: a property cannot be dropped from its object type while a lineage edge or a metric
+still uses it (`incompatible_change`). Lineage is saved in the registry state (`state.lineage`).
+On load, every edge is added again through the same checks, so a dangling or cyclic edge in an
+edited file is refused. Snapshots written before lineage existed still load, with an empty graph.
+
+`seedDomainLineage(registry)` records only what this repo can show: every domain object type comes
+from the deployed Postgres database `source:postgres.cumulus_id`, the one named in
+`scripts/setup.sh`. Table- and column-level edges come later, once the app's schema is mapped.
+
 ## Extending
 
 Add the type, link or metric to `tools/ontology/domain.mjs` (or register it at runtime), then add
 a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `code`:
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
 `invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
-`write_failed`.
+`write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`.
 
 ## Still to build
 
-Lineage graph and impact analysis, Action Types
+Action Types
 (`revoke_session`, `grant_role`, `disable_account`) with RBAC/ABAC, preconditions, dry-run and a
 hash-chained audit log, search and link traversal, and an agent surface (tool descriptors / HTTP).

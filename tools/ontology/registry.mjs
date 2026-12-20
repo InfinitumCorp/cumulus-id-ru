@@ -3,6 +3,8 @@
 // and link writes and metric evaluation over the stored objects.
 // Zero dependencies; Node >= 20.
 
+import { LineageGraph, _setErrorClass } from './lineage.mjs';
+
 const TYPE_NAME = /^[A-Z][A-Za-z0-9]{0,63}$/;
 const PROP_NAME = /^[a-z][A-Za-z0-9_]{0,63}$/;
 const LINK_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
@@ -28,6 +30,7 @@ export class OntologyError extends Error {
 }
 
 const fail = (code, msg) => { throw new OntologyError(code, msg); };
+_setErrorClass(OntologyError);
 
 function deepFreeze(o) {
   if (o && typeof o === 'object' && !Object.isFrozen(o)) {
@@ -139,6 +142,7 @@ export class OntologyRegistry {
     this.history = []; // { kind, name, version, at, change }
     this.objects = new Map(); // type -> Map<pk, object>
     this.links = new Map(); // linkType -> Map<"src\u0000tgt", {source, target, createdAt}>
+    this.lineage = new LineageGraph(this);
   }
 
   #record(kind, name, version, change) {
@@ -178,6 +182,14 @@ export class OntologyRegistry {
     const prev = this.objectTypes.get(name);
     if (prev) {
       if (prev.primaryKey !== primaryKey) fail('incompatible_change', `${name}: the primary key cannot change`);
+      for (const k of Object.keys(prev.properties)) {
+        if (!properties[k] && this.lineage.references(name, k)) fail('incompatible_change', `${name}.${k}: lineage edges reference this property; remove them first`);
+        if (!properties[k]) {
+          for (const m of this.metrics.values()) {
+            if (m.objectType === name && (m.property === k || m.filter.some((f) => f.property === k))) fail('incompatible_change', `${name}.${k}: metric ${m.name} uses this property`);
+          }
+        }
+      }
       const stored = this.objects.get(name);
       for (const [k, p] of Object.entries(prev.properties)) {
         const np = properties[k];
@@ -443,6 +455,7 @@ export class OntologyRegistry {
       objects,
       links,
       history: clone(this.history),
+      lineage: this.lineage.exportState(),
     };
   }
 
@@ -524,6 +537,8 @@ export class OntologyRegistry {
         || typeof h.at !== 'string' || !ISO_TS.test(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
     }
     r.history = history.map((h) => deepFreeze({ kind: h.kind, name: h.name, version: h.version, at: h.at, change: h.change }));
+    // Snapshots written before lineage existed have no lineage key.
+    r.lineage.importState(state.lineage, (t) => ISO_TS.test(t) && !Number.isNaN(Date.parse(t)));
     return r;
   }
 }
