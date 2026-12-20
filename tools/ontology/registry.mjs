@@ -95,6 +95,9 @@ function normProperty(typeName, name, p) {
   return out;
 }
 
+/** Throws invalid_object unless v fits property definition prop. */
+export function checkPropertyValue(where, prop, v) { checkValue(where, prop, v); }
+
 function checkValue(where, prop, v) {
   switch (prop.type) {
     case 'string': if (typeof v !== 'string') fail('invalid_object', `${where}: expected string`); break;
@@ -117,7 +120,8 @@ function cmp(a, b) {
   return a - b;
 }
 
-function filterMatches(obj, f) {
+/** True if obj satisfies one normalised filter clause (see normalizeFilter). */
+export function filterMatches(obj, f) {
   const v = obj[f.property];
   switch (f.op) {
     case 'exists': return f.value === false ? v === undefined : v !== undefined;
@@ -325,6 +329,11 @@ export class OntologyRegistry {
       if (['gt', 'gte', 'lt', 'lte'].includes(f.op) && !['integer', 'number', 'timestamp', 'string'].includes(p.type)) fail('invalid_definition', `${where}: ${f.op} needs an ordered property`);
       return { property: f.property, op: f.op, value: clone(f.value) };
     });
+  }
+
+  /** Validate and normalise a filter over an object type's properties. */
+  normalizeFilter(objectTypeName, filter, where = objectTypeName) {
+    return this.#normFilter(where, this.getObjectType(objectTypeName), filter);
   }
 
   getMetric(name) {

@@ -134,16 +134,98 @@ edited file is refused. Snapshots written before lineage existed still load, wit
 from the deployed Postgres database `source:postgres.cumulus_id`, the one named in
 `scripts/setup.sh`. Table- and column-level edges come later, once the app's schema is mapped.
 
+## Actions, policies and audit (`tools/ontology/actions.mjs`)
+
+`new ActionEngine(registry, { policy, audit })` holds Action Types. An action is bound to one
+Object Type and its target is a required `objectRef` parameter (`targetParam`). Definitions are
+data only. They never contain code.
+
+- **Parameters**: `string` (maxLength up to 1000), `integer`, `number`, `boolean`,
+  `timestamp`, `enum` and `objectRef` (the object must exist). Unknown, missing or mistyped
+  parameters are refused with `invalid_parameters`.
+- **Preconditions**: the same filter clauses metrics use, checked on the target object
+  (`precondition_failed`).
+- **Edits**:
+  - `set`: changes a property of the target.
+  - `setLinked`: changes the objects linked from the target, optionally filtered with `where`.
+  - `link` / `unlink`: the endpoints are `'target'` or `{ param }`.
+  - A value is a literal, `{ param }` or `{ now: true }`.
+  - Types are checked when the action is registered. The primary key cannot be edited.
+- **Versions**: an action's version goes up when its definition changes. Each audit entry
+  records the definition's `actionHash`.
+
+`Policy` (RBAC + ABAC):
+
+- `roles` map role names to permissions. A permission may end in `:*`, and `*` grants
+  everything.
+- `rowRules` require that `object[property]` match the principal's `attributes[attribute]`,
+  unless the principal holds `unlessPermission`. For example, a member may revoke only sessions
+  whose `accountId` is their own.
+- `forbidSelf` on an action refuses a target equal to the principal's own attribute. This is how
+  `grant_role` stops self-grants.
+- `columnRules` name the permission needed to `write` (or `read`) one property. Write rules are
+  checked against every property the plan changes, including cascaded ones.
+- Properties classified `personal` also need `read:personal`. `policy.redact()` removes the
+  properties a reader may not see.
+
+`apply(principal, name, params, { dryRun })` checks these steps in order:
+
+1. Permission.
+2. Parameters.
+3. Target.
+4. Row policy.
+5. Preconditions.
+6. Plan.
+7. Column policy.
+
+It then writes through the registry's own validation (schema, cardinality, duplicates). If one
+write fails, the writes before it are undone. A dry run does the same work, returns
+`{ outcome: 'planned', changes }` and undoes it. A dry run writes no audit entry.
+
+**Audit log** (`AuditLog`):
+
+- Every non-dry attempt by a valid principal is appended as `committed`, `denied`
+  (`policy_denied`) or `rejected`. The error carries the entry in `err.audit`.
+- Each entry has `seq`, `prevHash` and the SHA-256 of its canonical body. Editing, dropping or
+  reordering any entry fails `verify()` (`invalid_audit`). Entries are frozen.
+- `AuditLog.open(path)` keeps one JSON line per entry. The file is mode 0600 and fsynced before
+  an entry is accepted. Opening refuses a file whose chain does not verify or whose last line is
+  incomplete.
+- The audit log is kept separate from the registry snapshot. Action and policy definitions are
+  code (`seedDomainActions`, `DOMAIN_POLICY`), not snapshot state.
+
+Seeded actions:
+
+| Action | Target | Precondition | Edits |
+| --- | --- | --- | --- |
+| `revoke_session` | Session | status active | status revoked, revokedAt now |
+| `grant_role` | Account | status active, not self | link Account-has-Role to `roleId` |
+| `disable_account` | Account | status not disabled | status disabled; active sessions revoked |
+
+`disable_account` requires a `reason`.
+
+Seeded roles:
+
+| Role | Permissions |
+| --- | --- |
+| `security_admin` | Revoke and disable on any account, read personal data, write the status columns |
+| `access_admin` | `grant_role` on any account |
+| `member` | Revoke own sessions only |
+| `agent_readonly` | Nothing |
+
+Lineage `action:` nodes are not yet derived from action definitions. Record them as explicit
+edges for now.
+
 ## Extending
 
 Add the type, link or metric to `tools/ontology/domain.mjs` (or register it at runtime), then add
 a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `code`:
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
 `invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
-`write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`.
+`write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`, `invalid_policy`,
+`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`.
 
 ## Still to build
 
-Action Types
-(`revoke_session`, `grant_role`, `disable_account`) with RBAC/ABAC, preconditions, dry-run and a
-hash-chained audit log, search and link traversal, and an agent surface (tool descriptors / HTTP).
+Search and multi-hop link traversal (query engine), an agent surface (MCP-style tool descriptors /
+HTTP) over queries and actions, and lineage derived from action definitions.
