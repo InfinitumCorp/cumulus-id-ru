@@ -7,6 +7,9 @@ export {
 } from './ontology/actions.mjs';
 export { QueryEngine, QUERY_LIMITS, DIRECTIONS } from './ontology/query.mjs';
 export {
+  OntologyAgentSurface, createOntologyHttpHandler, statusForCode, LINEAGE_PERMISSION, AGENT_HTTP_LIMITS,
+} from './ontology/agent.mjs';
+export {
   seedDomain, seedDomainLineage, seedDomainActions, DOMAIN_OBJECT_TYPES, DOMAIN_LINK_TYPES, DOMAIN_METRICS,
   DOMAIN_LINEAGE_SOURCE, DOMAIN_ACTION_TYPES, DOMAIN_POLICY,
 } from './ontology/domain.mjs';

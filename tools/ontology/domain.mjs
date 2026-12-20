@@ -167,7 +167,7 @@ export const DOMAIN_POLICY = {
     security_admin: [
       'action:revoke_session', 'action:disable_account', 'scope:any_account', 'read:personal',
       'write:Account.status', 'write:Session.status', 'write:Session.revokedAt',
-      'query:*', 'metric:*', 'scope:read_any_account',
+      'query:*', 'metric:*', 'scope:read_any_account', 'lineage:read',
     ],
     access_admin: [
       'action:grant_role', 'scope:any_account',
@@ -177,9 +177,9 @@ export const DOMAIN_POLICY = {
       'action:revoke_session', 'write:Session.status', 'write:Session.revokedAt',
       'query:Account', 'query:Session', 'query:Credential', 'query:LoginAttempt',
     ],
-    // Agents may read and aggregate everything except personal properties,
-    // and may not act.
-    agent_readonly: ['query:*', 'metric:*', 'scope:read_any_account'],
+    // Agents may read, aggregate and inspect lineage for everything except
+    // personal properties, and may not act.
+    agent_readonly: ['query:*', 'metric:*', 'scope:read_any_account', 'lineage:read'],
   },
   rowRules: [
     { objectType: 'Session', permission: 'action:*', property: 'accountId', attribute: 'accountId', unlessPermission: 'scope:any_account' },
