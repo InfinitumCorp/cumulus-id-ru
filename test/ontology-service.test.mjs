@@ -132,3 +132,14 @@ test('principals file must be a regular file of sane size', async () => {
   writeFileSync(big, 'x'.repeat(1_048_577), { mode: 0o600 });
   assert.throws(() => assertPrincipalsFileMode(big), /too large/);
 });
+
+test('service: a pre-existing group/world-readable data dir is tightened to 0700', { skip: process.platform === 'win32' }, async (t) => {
+  const { mkdirSync, statSync, chmodSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'onto-mode-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, 'data');
+  mkdirSync(data, { mode: 0o755 });
+  chmodSync(data, 0o755);
+  createOntologyService({ dataDir: data, principals: loadPrincipals(doc()) });
+  assert.equal(statSync(data).mode & 0o777, 0o700);
+});

@@ -8,7 +8,7 @@
 // See docs/ONTOLOGY.md ("Running the service").
 import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFileSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, mkdirSync, statSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { OntologyRegistry } from './registry.mjs';
 import { QueryEngine } from './query.mjs';
@@ -56,6 +56,8 @@ export function createOntologyService({ dataDir, principals, now } = {}) {
   if (!dataDir || typeof dataDir !== 'string') throw new TypeError('dataDir is required');
   if (!(principals instanceof Map) || principals.size === 0) throw new TypeError('at least one principal is required');
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  // mkdir's mode only applies on creation; tighten a pre-existing directory holding audit and ontology data.
+  if (process.platform !== 'win32') chmodSync(dataDir, 0o700);
   const file = join(dataDir, 'ontology.json');
   const opts = now ? { now } : {};
   let registry = loadOntology(file, opts);
