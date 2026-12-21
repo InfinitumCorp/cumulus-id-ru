@@ -116,6 +116,10 @@ test('persistence: a correctly digested but invalid state is still refused', asy
   assert.throws(() => deserializeOntology(reseal((s) => {
     s.links['Account-has-Role'][0].createdAt = '2026-02-31T00:00:00Z';
   })), code('invalid_snapshot'));
+  // Impossible calendar dates in the other timestamp-bearing fields.
+  assert.throws(() => deserializeOntology(reseal((s) => { s.history[0].at = '2026-04-31T00:00:00Z'; })), code('invalid_snapshot'));
+  assert.throws(() => deserializeOntology(reseal((s) => { s.metrics[0].createdAt = '2026-02-29T00:00:00Z'; })), code('invalid_snapshot'));
+  assert.throws(() => deserializeOntology(reseal((s) => { s.objectTypes[0].updatedAt = '2026-13-01T00:00:00Z'; })), code('invalid_snapshot'));
   // A bad version number.
   assert.throws(() => deserializeOntology(reseal((s) => { s.metrics[0].version = 0; })), code('invalid_snapshot'));
 });
