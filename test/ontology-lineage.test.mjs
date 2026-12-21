@@ -216,6 +216,11 @@ test('lineage: a snapshot with malformed log entries or shape is refused', () =>
     (s) => { s.lineage.edges[0].bogus = 1; },
     (s) => { delete s.lineage.edges[0].actor; },
     (s) => { s.lineage.edges[0].actor = null; },
+    (s) => { s.lineage.edges[0].from = [s.lineage.edges[0].from]; },
+    (s) => { s.lineage.edges[0].to = [s.lineage.edges[0].to]; },
+    (s) => { s.lineage.edges[0].from = 42; },
+    (s) => { s.lineage.edges[0].description = 5; },
+    (s) => { s.lineage.edges[0].description = ['x']; },
   ]) {
     const state = fresh();
     mutate(state);
