@@ -244,3 +244,15 @@ test('ordered filters distinguish timestamps that differ below one millisecond',
   const [lte] = r.normalizeFilter('Ev', [{ property: 'at', op: 'lte', value: '2026-01-01T00:00:00.0001Z' }]);
   assert.equal(filterMatches({ at: '2026-01-01T00:00:00.00010Z' }, lte), true);
 });
+
+test('ordered filters compare timestamps across UTC offsets, including sub-millisecond ties', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev2', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  const [gt] = r.normalizeFilter('Ev2', [{ property: 'at', op: 'gt', value: '2026-01-01T03:00:00.0001+03:00' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0002Z' }, gt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0001Z' }, gt), false);
+  assert.equal(filterMatches({ at: '2025-12-31T23:59:59.9999Z' }, gt), false);
+  const [lt] = r.normalizeFilter('Ev2', [{ property: 'at', op: 'lt', value: '2026-01-01T00:00:00Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T02:59:59+03:00' }, lt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T03:00:00+03:00' }, lt), false);
+});
