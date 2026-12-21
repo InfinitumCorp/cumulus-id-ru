@@ -230,7 +230,7 @@ export class LineageGraph {
       if (e.description !== undefined && this.edges.get(edgeKey(e.from, e.to)).description !== e.description) bad('edge description not canonical');
     }
     for (const l of state.log) {
-      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || typeof l.from !== 'string' || typeof l.to !== 'string'
+      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || !NODE.test(l.from) || !NODE.test(l.to)
         || typeof l.actor !== 'string' || !ACTOR.test(l.actor) || typeof l.at !== 'string' || !isTs(l.at) || Object.keys(l).length !== 5) bad('bad log entry');
     }
     this.log = state.log.map((l) => Object.freeze({ op: l.op, from: l.from, to: l.to, actor: l.actor, at: l.at }));

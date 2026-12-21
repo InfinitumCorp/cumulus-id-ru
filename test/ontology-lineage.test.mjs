@@ -186,3 +186,12 @@ test('lineage: persisted with the registry, re-validated on load', () => {
     assert.throws(() => deserializeOntology(text), code('invalid_snapshot'));
   }
 });
+
+test('lineage: a snapshot whose log names a malformed node is refused', () => {
+  const r = pipeline();
+  const state = JSON.parse(JSON.stringify(r.exportState()));
+  state.lineage.log[0].from = 'not a node';
+  assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+  state.lineage.log[0].from = 42;
+  assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+});
