@@ -199,3 +199,9 @@ test('metrics: computed with filters and group-by', () => {
   assert.throws(() => r.computeMetric('people', { groupBy: ['nope'] }), code('invalid_query'));
   assert.throws(() => r.computeMetric('ghost'), code('not_found'));
 });
+
+test('canonicalJson matches JSON semantics for undefined array slots', async () => {
+  const { canonicalJson } = await import('../tools/ontology/registry.mjs');
+  assert.equal(canonicalJson([undefined, 1]), '[null,1]');
+  assert.equal(canonicalJson({ b: [undefined], a: undefined }), '{"b":[null]}');
+});

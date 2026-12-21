@@ -44,7 +44,7 @@ const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)
 
 // Canonical JSON (sorted keys) so equal definitions compare equal.
 export function canonicalJson(v) {
-  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (Array.isArray(v)) return '[' + v.map((x) => (x === undefined ? 'null' : canonicalJson(x))).join(',') + ']';
   if (v && typeof v === 'object') {
     return '{' + Object.keys(v).sort().filter((k) => v[k] !== undefined)
       .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
