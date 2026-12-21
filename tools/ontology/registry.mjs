@@ -490,7 +490,7 @@ export class OntologyRegistry {
       if (!plainObject(d)) fail('invalid_snapshot', `${what} must be an object`);
       const { version, createdAt, updatedAt, ...body } = d;
       if (!Number.isSafeInteger(version) || version < 1) fail('invalid_snapshot', `${what}: bad version`);
-      for (const ts of [createdAt, updatedAt]) if (typeof ts !== 'string' || !ISO_TS.test(ts)) fail('invalid_snapshot', `${what}: bad timestamp`);
+      for (const ts of [createdAt, updatedAt]) if (!validTimestamp(ts)) fail('invalid_snapshot', `${what}: bad timestamp`);
       return { version, createdAt, updatedAt, body };
     };
     const install = (map, def, m, what) => {
@@ -504,7 +504,7 @@ export class OntologyRegistry {
       const { deprecated, ...body } = m.body;
       if (r.objectTypes.has(body.name)) fail('invalid_snapshot', `duplicate object type ${body.name}`);
       if (deprecated !== undefined) {
-        if (!plainObject(deprecated) || typeof deprecated.reason !== 'string' || !deprecated.reason.trim() || typeof deprecated.at !== 'string' || !ISO_TS.test(deprecated.at) || Object.keys(deprecated).length !== 2) {
+        if (!plainObject(deprecated) || typeof deprecated.reason !== 'string' || !deprecated.reason.trim() || !validTimestamp(deprecated.at) || Object.keys(deprecated).length !== 2) {
           fail('invalid_snapshot', `${body.name}: bad deprecation record`);
         }
         deprecations.push([body.name, m]);
@@ -539,7 +539,7 @@ export class OntologyRegistry {
       const edges = r.links.get(n);
       for (const e of arr(list, `links.${n}`)) {
         if (!plainObject(e) || Object.keys(e).some((k) => !['source', 'target', 'createdAt'].includes(k))) fail('invalid_snapshot', `${n}: bad link record`);
-        if (typeof e.createdAt !== 'string' || !ISO_TS.test(e.createdAt)) fail('invalid_snapshot', `${n}: bad link timestamp`);
+        if (!validTimestamp(e.createdAt)) fail('invalid_snapshot', `${n}: bad link timestamp`);
         if (!r.objects.get(lt.sourceType).has(e.source) || !r.objects.get(lt.targetType).has(e.target)) fail('invalid_snapshot', `${n}: dangling link ${e.source} -> ${e.target}`);
         const k = JSON.stringify([e.source, e.target]);
         if (edges.has(k)) fail('invalid_snapshot', `${n}: duplicate link ${e.source} -> ${e.target}`);
@@ -551,11 +551,11 @@ export class OntologyRegistry {
     const history = arr(state.history, 'history');
     for (const h of history) {
       if (!plainObject(h) || !['objectType', 'linkType', 'metric'].includes(h.kind) || typeof h.name !== 'string' || !Number.isSafeInteger(h.version)
-        || typeof h.at !== 'string' || !ISO_TS.test(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
+        || !validTimestamp(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
     }
     r.history = history.map((h) => deepFreeze({ kind: h.kind, name: h.name, version: h.version, at: h.at, change: h.change }));
     // Snapshots written before lineage existed have no lineage key.
-    r.lineage.importState(state.lineage, (t) => ISO_TS.test(t) && !Number.isNaN(Date.parse(t)));
+    r.lineage.importState(state.lineage, validTimestamp);
     return r;
   }
 }

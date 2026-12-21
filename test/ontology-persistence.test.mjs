@@ -112,6 +112,10 @@ test('persistence: a correctly digested but invalid state is still refused', asy
   })), code('invalid_snapshot'));
   // A duplicate primary key.
   assert.throws(() => deserializeOntology(reseal((s) => { s.objects.Role.push({ ...s.objects.Role[0] }); })), code('invalid_snapshot'));
+  // An impossible calendar date (Feb 31) in a link timestamp.
+  assert.throws(() => deserializeOntology(reseal((s) => {
+    s.links['Account-has-Role'][0].createdAt = '2026-02-31T00:00:00Z';
+  })), code('invalid_snapshot'));
   // A bad version number.
   assert.throws(() => deserializeOntology(reseal((s) => { s.metrics[0].version = 0; })), code('invalid_snapshot'));
 });
