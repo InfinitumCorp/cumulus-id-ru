@@ -105,11 +105,19 @@ function checkValue(where, prop, v) {
     case 'number': if (typeof v !== 'number' || !Number.isFinite(v)) fail('invalid_object', `${where}: expected finite number`); break;
     case 'boolean': if (typeof v !== 'boolean') fail('invalid_object', `${where}: expected boolean`); break;
     case 'timestamp':
-      if (typeof v !== 'string' || !ISO_TS.test(v) || Number.isNaN(Date.parse(v))) fail('invalid_object', `${where}: expected ISO-8601 timestamp`);
+      if (!validTimestamp(v)) fail('invalid_object', `${where}: expected ISO-8601 timestamp`);
       break;
     case 'enum': if (!prop.values.includes(v)) fail('invalid_object', `${where}: expected one of ${prop.values.join(', ')}`); break;
     default: fail('invalid_object', `${where}: unknown type`);
   }
+}
+
+/** True for a well-formed ISO-8601 timestamp whose calendar date really exists (rejects e.g. Feb 31). */
+function validTimestamp(v) {
+  if (typeof v !== 'string' || !ISO_TS.test(v) || Number.isNaN(Date.parse(v))) return false;
+  const [y, m, d] = v.slice(0, 10).split('-').map(Number);
+  const dim = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  return m >= 1 && m <= 12 && d >= 1 && d <= dim;
 }
 
 function cmp(a, b) {

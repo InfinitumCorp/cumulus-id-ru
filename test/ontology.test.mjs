@@ -212,3 +212,13 @@ test('metadata rejects non-finite numbers', () => {
   }
   assert.doesNotThrow(() => reg().registerObjectType({ ...person, metadata: { x: 1.5 } }));
 });
+
+test('timestamp rejects impossible calendar dates', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  const mk = (at) => () => r.validateObject('Person', { id: 'p', at });
+  assert.throws(mk('2026-02-31T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2026-04-31T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2027-02-29T00:00:00Z'), code('invalid_object'));
+  assert.doesNotThrow(mk('2028-02-29T00:00:00Z'));
+});
