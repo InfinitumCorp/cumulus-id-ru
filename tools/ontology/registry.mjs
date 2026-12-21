@@ -135,14 +135,20 @@ function cmp(a, b, temporal = true) {
   return a - b;
 }
 
+/** Equality for filters: timestamp-typed values are equal when they are the same instant. */
+function same(a, b, f) {
+  if (a === b) return true;
+  return f.temporal !== false && typeof a === 'string' && typeof b === 'string' && validTimestamp(a) && validTimestamp(b) && cmp(a, b) === 0;
+}
+
 /** True if obj satisfies one normalised filter clause (see normalizeFilter). */
 export function filterMatches(obj, f) {
   const v = obj[f.property];
   switch (f.op) {
     case 'exists': return f.value === false ? v === undefined : v !== undefined;
-    case 'eq': return v === f.value;
-    case 'ne': return v !== f.value;
-    case 'in': return f.value.includes(v);
+    case 'eq': return same(v, f.value, f);
+    case 'ne': return !same(v, f.value, f);
+    case 'in': return f.value.some((x) => same(v, x, f));
     case 'gt': return v !== undefined && cmp(v, f.value, f.temporal !== false) > 0;
     case 'gte': return v !== undefined && cmp(v, f.value, f.temporal !== false) >= 0;
     case 'lt': return v !== undefined && cmp(v, f.value, f.temporal !== false) < 0;

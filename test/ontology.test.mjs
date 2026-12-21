@@ -314,3 +314,15 @@ test('count_distinct on timestamps counts equal instants once across UTC offsets
   r.registerMetric({ name: 'instants', objectType: 'Person', aggregation: 'count_distinct', property: 'at' });
   assert.deepEqual(r.computeMetric('instants'), [{ group: {}, value: 2 }]);
 });
+
+test('eq/ne/in filters on timestamps match equal instants across UTC offsets; strings stay exact', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Tm', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp', label: 'string' } });
+  const o = { at: '2026-12-20T12:00:00+03:00', label: '2026-12-20T12:00:00+03:00' };
+  const f = (property, op, value) => r.normalizeFilter('Tm', [{ property, op, value }])[0];
+  assert.equal(filterMatches(o, f('at', 'eq', '2026-12-20T09:00:00Z')), true);
+  assert.equal(filterMatches(o, f('at', 'ne', '2026-12-20T09:00:00Z')), false);
+  assert.equal(filterMatches(o, f('at', 'in', ['2026-12-21T09:00:00Z', '2026-12-20T09:00:00Z'])), true);
+  assert.equal(filterMatches(o, f('at', 'eq', '2026-12-20T09:00:00.0005Z')), false);
+  assert.equal(filterMatches(o, f('label', 'eq', '2026-12-20T09:00:00Z')), false);
+});
