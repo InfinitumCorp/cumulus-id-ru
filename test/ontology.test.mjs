@@ -278,3 +278,21 @@ test('min/max timestamp metrics break sub-millisecond ties like ordered filters'
   assert.deepEqual(r.computeMetric('first3'), [{ group: {}, value: '2026-01-01T03:00:00.0001+03:00' }]);
   assert.deepEqual(r.computeMetric('last3'), [{ group: {}, value: '2026-01-01T00:00:00.0002Z' }]);
 });
+
+test('min/max metrics order numbers numerically and yield null with no values', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev4', primaryKey: 'id', properties: { id: { type: 'string', required: true }, n: 'number' } });
+  r.registerMetric({ name: 'lo4', objectType: 'Ev4', aggregation: 'min', property: 'n' });
+  r.registerMetric({ name: 'hi4', objectType: 'Ev4', aggregation: 'max', property: 'n' });
+  r.putObject('Ev4', { id: 'a', n: 10 });
+  r.putObject('Ev4', { id: 'b', n: 9 });
+  r.putObject('Ev4', { id: 'c', n: -2.5 });
+  r.putObject('Ev4', { id: 'd' });
+  assert.deepEqual(r.computeMetric('lo4'), [{ group: {}, value: -2.5 }]);
+  assert.deepEqual(r.computeMetric('hi4'), [{ group: {}, value: 10 }]);
+  const empty = reg();
+  empty.registerObjectType({ name: 'Ev4', primaryKey: 'id', properties: { id: { type: 'string', required: true }, n: 'number' } });
+  empty.registerMetric({ name: 'lo4', objectType: 'Ev4', aggregation: 'min', property: 'n' });
+  empty.putObject('Ev4', { id: 'x' });
+  assert.deepEqual(empty.computeMetric('lo4'), [{ group: {}, value: null }]);
+});
