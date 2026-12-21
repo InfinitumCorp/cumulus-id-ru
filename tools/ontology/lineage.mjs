@@ -236,12 +236,17 @@ export class LineageGraph {
     }
     // The audit log must replay to exactly the edge set (add/remove in order).
     const live = new Set();
+    const added = new Map();
     for (const l of state.log) {
       const k = edgeKey(l.from, l.to);
-      if (l.op === 'add') { if (live.has(k)) bad(`log adds ${l.from} -> ${l.to} twice`); live.add(k); }
+      if (l.op === 'add') { if (live.has(k)) bad(`log adds ${l.from} -> ${l.to} twice`); live.add(k); added.set(k, l); }
       else if (!live.delete(k)) bad(`log removes ${l.from} -> ${l.to} which is not live`);
     }
     if (live.size !== this.edges.size || [...live].some((k) => !this.edges.has(k))) bad('log does not replay to the recorded edges');
+    for (const k of live) {
+      const e = this.edges.get(k), l = added.get(k);
+      if (e.actor !== l.actor || e.at !== l.at) bad(`log entry for ${e.from} -> ${e.to} disagrees with the edge's actor or timestamp`);
+    }
     this.log = state.log.map((l) => Object.freeze({ op: l.op, from: l.from, to: l.to, actor: l.actor, at: l.at }));
   }
 }

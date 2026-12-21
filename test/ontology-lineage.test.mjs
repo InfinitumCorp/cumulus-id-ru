@@ -240,3 +240,14 @@ test('lineage: a snapshot whose log does not replay to its edges is refused', ()
   dup.lineage.log.push({ ...dup.lineage.log[0] }); // adds the same edge twice
   assert.throws(() => OntologyRegistry.fromState(dup), code('invalid_snapshot'));
 });
+
+test('lineage: a snapshot whose log disagrees with an edge actor or timestamp is refused', () => {
+  const base = JSON.parse(JSON.stringify(pipeline().exportState()));
+  assert.doesNotThrow(() => OntologyRegistry.fromState(JSON.parse(JSON.stringify(base))));
+  const actor = JSON.parse(JSON.stringify(base));
+  actor.lineage.log[0].actor = 'someone-else';
+  assert.throws(() => OntologyRegistry.fromState(actor), code('invalid_snapshot'));
+  const at = JSON.parse(JSON.stringify(base));
+  at.lineage.log[0].at = '2020-01-01T00:00:00.000Z';
+  assert.throws(() => OntologyRegistry.fromState(at), code('invalid_snapshot'));
+});
