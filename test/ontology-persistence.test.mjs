@@ -147,3 +147,15 @@ test('a file saved with a leading UTF-8 BOM still loads', () => {
   assert.ok(deserializeOntology('﻿' + serializeOntology(r)));
   assert.throws(() => deserializeOntology('﻿'), code('invalid_snapshot'));
 });
+
+test('persistence: non-document inputs are refused with invalid_snapshot', () => {
+  const good = JSON.parse(serializeOntology(populated()));
+  const bad = [
+    '', 'null', '[]', '42', '"text"', '{}',
+    JSON.stringify({ ...good, format: 'other/1' }),
+    JSON.stringify({ ...good, state: [] }),
+    JSON.stringify({ ...good, sha256: 123 }),
+    JSON.stringify({ format: good.format, state: good.state }),
+  ];
+  for (const text of bad) assert.throws(() => deserializeOntology(text), code('invalid_snapshot'), text.slice(0, 40));
+});
