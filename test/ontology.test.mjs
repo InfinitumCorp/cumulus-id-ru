@@ -349,3 +349,15 @@ test('groupBy results are ordered by typed value: numbers numerically, timestamp
   assert.deepEqual(r.computeMetric('n', { groupBy: ['age'] }).map((g) => g.group.age), [9, 10, 100, null]);
   assert.deepEqual(r.computeMetric('n', { groupBy: ['at'] }).map((g) => g.group.at), ['2026-12-20T10:00:00+03:00', '2026-12-20T08:00:00Z', null]);
 });
+
+test('sum/avg skip missing values: sum is 0 and avg is null when a group has none', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev5', primaryKey: 'id', properties: { id: { type: 'string', required: true }, g: 'string', n: 'number' } });
+  r.registerMetric({ name: 'sum5', objectType: 'Ev5', aggregation: 'sum', property: 'n' });
+  r.registerMetric({ name: 'avg5', objectType: 'Ev5', aggregation: 'avg', property: 'n' });
+  r.putObject('Ev5', { id: 'a', g: 'x', n: 1 });
+  r.putObject('Ev5', { id: 'b', g: 'x', n: 2 });
+  r.putObject('Ev5', { id: 'c', g: 'y' });
+  assert.deepEqual(r.computeMetric('sum5', { groupBy: ['g'] }), [{ group: { g: 'x' }, value: 3 }, { group: { g: 'y' }, value: 0 }]);
+  assert.deepEqual(r.computeMetric('avg5', { groupBy: ['g'] }), [{ group: { g: 'x' }, value: 1.5 }, { group: { g: 'y' }, value: null }]);
+});
