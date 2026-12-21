@@ -159,3 +159,13 @@ test('persistence: non-document inputs are refused with invalid_snapshot', () =>
   ];
   for (const text of bad) assert.throws(() => deserializeOntology(text), code('invalid_snapshot'), text.slice(0, 40));
 });
+
+test('persistence: saving into a missing directory fails cleanly; loading a non-JSON file is invalid_snapshot', (t) => {
+  const dir = tmp(); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => saveOntology(join(dir, 'nope', 'ontology.json'), populated()), (e) => e.code === 'ENOENT');
+  assert.deepEqual(readdirSync(dir), []);
+  const file = join(dir, 'garbage.json');
+  writeFileSync(file, 'not json at all');
+  assert.throws(() => loadOntology(file), code('invalid_snapshot'));
+  assert.throws(() => loadOntology(dir), (e) => e.code === 'EISDIR');
+});
