@@ -292,3 +292,28 @@ test('lineage: an add/remove/re-add history survives serialize and deserialize',
   // the re-added edge's actor/timestamp must come from the latest add, not the first
   assert.equal(back.lineage.listEdges()[0].actor, 'etl2');
 });
+
+test('lineage: removeEdge of an unknown or malformed edge is not_found and leaves the log alone', () => {
+  const r = fresh();
+  r.lineage.addEdge({ from: 'source:pg.sessions#state', to: 'object:Session#status', actor: 'etl' });
+  const before = r.lineage.log.length;
+  for (const edge of [
+    { from: 'source:pg.sessions#state', to: 'object:Session#ends' },
+    { from: 7, to: null },
+    { from: undefined, to: undefined },
+  ]) assert.throws(() => r.lineage.removeEdge({ ...edge, actor: 'admin' }), code('not_found'));
+  assert.equal(r.lineage.log.length, before);
+  assert.equal(r.lineage.listEdges().length, 1);
+});
+
+test('lineage: exportState returns copies, so mutating it cannot alter the graph or its log', () => {
+  const r = fresh();
+  r.lineage.addEdge({ from: 'source:pg.sessions#state', to: 'object:Session#status', actor: 'etl' });
+  const s = r.lineage.exportState();
+  s.edges[0].actor = 'evil';
+  s.log[0].actor = 'evil';
+  s.edges.push({}); s.log.push({});
+  assert.equal(r.lineage.listEdges()[0].actor, 'etl');
+  assert.equal(r.lineage.log.length, 1);
+  assert.equal(r.lineage.log[0].actor, 'etl');
+});
