@@ -277,3 +277,18 @@ test('lineage: removeEdge refuses a bad actor without touching the edge or the l
   assert.deepEqual([last.op, last.from, last.to, last.actor], ['remove', edge.from, edge.to, 'admin']);
   assert.equal(r.lineage.log.length, before + 1);
 });
+
+test('lineage: an add/remove/re-add history survives serialize and deserialize', () => {
+  const r = fresh();
+  const L = r.lineage;
+  const e = { from: 'source:pg.sessions#state', to: 'object:Session#status' };
+  L.addEdge({ ...e, actor: 'etl' });
+  L.removeEdge({ ...e, actor: 'admin' });
+  const again = L.addEdge({ ...e, actor: 'etl2' });
+  assert.deepEqual(L.log.map((l) => l.op), ['add', 'remove', 'add']);
+  const back = deserializeOntology(serializeOntology(r));
+  assert.deepEqual(back.lineage.log, L.log);
+  assert.deepEqual(back.lineage.listEdges(), [again]);
+  // the re-added edge's actor/timestamp must come from the latest add, not the first
+  assert.equal(back.lineage.listEdges()[0].actor, 'etl2');
+});
