@@ -290,6 +290,8 @@ export class ActionEngine {
     this.policy = policy instanceof Policy ? policy : new Policy(registry, policy ?? {});
     this.audit = audit ?? new AuditLog();
     this.actionTypes = new Map();
+    // Lineage of action nodes is derived live from these definitions.
+    registry?.lineage?.attachActions?.(this);
   }
 
   // ---- definitions -------------------------------------------------------
@@ -472,10 +474,9 @@ export class ActionEngine {
           r.link(c.linkType, c.source, c.target);
           undo.push(() => r.unlink(c.linkType, c.source, c.target));
         } else {
-          const k = JSON.stringify([c.source, c.target]);
-          const edge = r.links.get(c.linkType)?.get(k);
+          const edge = r.links.get(c.linkType)?.get(JSON.stringify([c.source, c.target]));
           r.unlink(c.linkType, c.source, c.target);
-          undo.push(() => r.links.get(c.linkType).set(k, edge));
+          undo.push(() => r.restoreLink(c.linkType, edge));
         }
       }
     } catch (e) {

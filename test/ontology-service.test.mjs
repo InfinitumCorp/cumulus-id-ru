@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createOntologyService, loadPrincipals, bearerAuthenticator, startOntologyService } from '../tools/ontology/service.mjs';
+import { AuditLog } from '../tools/ontology.mjs';
+
+const sha = (s) => createHash('sha256').update(s).digest('hex');
+const SEC = 'test-token-security-admin-0001';
+const AGENT = 'test-token-agent-readonly-0002';
+const doc = (extra = []) => JSON.stringify({ principals: [
+  { tokenSha256: sha(SEC), id: 'u:sec', roles: ['security_admin'] },
+  { tokenSha256: sha(AGENT), id: 'agent:copilot', roles: ['agent_readonly'] },
+  ...extra,
+] });
+
+test('service: principals file is validated and only holds token hashes', () => {
+  assert.equal(loadPrincipals(doc()).size, 2);
+  assert.throws(() => loadPrincipals('nope'), TypeError);
+  assert.throws(() => loadPrincipals('{}'), TypeError);
+  assert.throws(() => loadPrincipals(JSON.stringify({ principals: [{ tokenSha256: 'abc', id: 'u:x' }] })), TypeError);
+  const dup = { tokenSha256: sha(SEC), id: 'u:dup', roles: [] };
+  assert.throws(() => loadPrincipals(doc([dup])), TypeError);
+  const auth = bearerAuthenticator(loadPrincipals(doc()));
+  const req = (h) => ({ headers: h ? { authorization: h } : {} });
+  assert.equal(auth(req(`Bearer ${SEC}`)).id, 'u:sec');
+  assert.equal(auth(req(`Bearer ${AGENT}`)).id, 'agent:copilot');
+  for (const bad of [undefined, 'Bearer', 'Bearer short', `Basic ${SEC}`, `Bearer ${SEC}x`, `bearer ${SEC}`, `Bearer ${SEC} extra`]) {
+    assert.equal(auth(req(bad)), null, String(bad));
+  }
+});
+
+test('service: createOntologyService needs a data dir and a principal', () => {
+  assert.throws(() => createOntologyService({ principals: loadPrincipals(doc()) }), TypeError);
+  assert.throws(() => createOntologyService({ dataDir: tmpdir(), principals: new Map() }), TypeError);
+});
+
+test('service: real loopback server with bearer auth, action, audit and restart persistence', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-svc-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const data = join(dir, 'data');
+
+  // First boot seeds the domain; add rows through the registry, then persist.
+  const T = '2026-12-21T00:00:00.000Z';
+  const svc = createOntologyService({ dataDir: data, principals: loadPrincipals(readFileSync(pfile, 'utf8')) });
+  svc.registry.putObject('Identity', { id: 'i1', status: 'active', createdAt: T, displayName: 'Ivan' });
+  svc.registry.putObject('Account', { id: 'a1', identityId: 'i1', status: 'active', createdAt: T });
+  svc.registry.putObject('Session', { id: 's1', accountId: 'a1', status: 'active', startedAt: T, expiresAt: '2026-12-30T00:00:00.000Z' });
+  svc.registry.link('Identity-has-Account', 'i1', 'a1');
+  svc.registry.link('Account-has-Session', 'a1', 's1');
+  svc.save();
+
+  const server = await startOntologyService({ dataDir: data, principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  assert.equal(server.address().address, '127.0.0.1');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const call = async (method, path, { token, body } = {}) => {
+    const headers = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const r = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: r.status, json: await r.json().catch(() => null) };
+  };
+
+  assert.equal((await call('GET', '/ontology/schema')).status, 401);
+  assert.equal((await call('GET', '/ontology/schema', { token: 'wrong-token-wrong-token' })).status, 401);
+  assert.equal((await call('GET', '/elsewhere', { token: SEC })).status, 404);
+  assert.equal((await call('GET', '/ontology/schema', { token: SEC })).status, 200);
+  // The read-only agent cannot act.
+  const denied = await call('POST', '/ontology/actions/revoke_session', { token: AGENT, body: { sessionId: "s1" } });
+  assert.equal(denied.status, 403);
+  const dry = await call('POST', '/ontology/actions/revoke_session?dryRun=1', { token: SEC, body: { sessionId: "s1" } });
+  assert.equal(dry.status, 200);
+  const done = await call('POST', '/ontology/actions/revoke_session', { token: SEC, body: { sessionId: "s1" } });
+  assert.equal(done.status, 200);
+  await new Promise((ok) => server.close(ok));
+
+  // Restart: committed state and the verified audit chain survive.
+  const again = createOntologyService({ dataDir: data, principals: loadPrincipals(readFileSync(pfile, 'utf8')) });
+  assert.equal(again.registry.getObject('Session', 's1').status, 'revoked');
+  assert.ok(again.audit.length >= 1);
+  assert.doesNotThrow(() => AuditLog.open(join(data, 'audit.jsonl')));
+  // The token itself is not stored anywhere in the data dir.
+  assert.ok(!readFileSync(join(data, 'ontology.json'), 'utf8').includes(SEC));
+  assert.ok(!readFileSync(join(data, 'audit.jsonl'), 'utf8').includes(SEC));
+});

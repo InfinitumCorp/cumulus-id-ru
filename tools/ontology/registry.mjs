@@ -147,6 +147,8 @@ export class OntologyRegistry {
     this.objects = new Map(); // type -> Map<pk, object>
     this.links = new Map(); // linkType -> Map<"src\u0000tgt", {source, target, createdAt}>
     this.lineage = new LineageGraph(this);
+    // Bumped on every object or link write; query indexes are rebuilt when it moves.
+    this.revision = 0;
   }
 
   #record(kind, name, version, change) {
@@ -343,9 +345,11 @@ export class OntologyRegistry {
   /**
    * Evaluate a governed metric. groupBy names properties of the metric's
    * object type; the result is [{ group: {...}, value }] sorted by group.
-   * extraFilter narrows (never widens) the canonical filter.
+   * filter narrows (never widens) the canonical filter; where(obj) is an
+   * extra row predicate (row-level security in the query engine).
    */
-  computeMetric(name, { groupBy = [], filter } = {}) {
+  computeMetric(name, { groupBy = [], filter, where } = {}) {
+    if (where !== undefined && typeof where !== 'function') fail('invalid_query', `${name}: where must be a function`);
     const m = this.getMetric(name);
     const ot = this.getObjectType(m.objectType);
     for (const g of groupBy) if (!ot.properties[g]) fail('invalid_query', `${name}: cannot group by unknown property ${g}`);
@@ -353,6 +357,7 @@ export class OntologyRegistry {
     const groups = new Map();
     for (const o of this.objects.get(m.objectType).values()) {
       if (!filters.every((f) => filterMatches(o, f))) continue;
+      if (where && !where(o)) continue;
       const key = groupBy.map((g) => o[g] ?? null);
       const k = JSON.stringify(key);
       if (!groups.has(k)) groups.set(k, { key, rows: [] });
@@ -386,6 +391,7 @@ export class OntologyRegistry {
     const ot = this.validateObject(typeName, obj);
     const stored = deepFreeze(Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== null && v !== undefined)));
     this.objects.get(typeName).set(stored[ot.primaryKey], stored);
+    this.revision++;
     return stored;
   }
 
@@ -403,6 +409,7 @@ export class OntologyRegistry {
   deleteObject(typeName, id) {
     this.getObjectType(typeName);
     if (!this.objects.get(typeName).delete(id)) fail('not_found', `${typeName} ${id} not found`);
+    this.revision++;
     let removed = 0;
     for (const [ln, edges] of this.links) {
       const lt = this.linkTypes.get(ln);
@@ -425,12 +432,28 @@ export class OntologyRegistry {
     const e = deepFreeze({ source, target, createdAt: this.now() });
     this.#checkCardinality(lt, [...edges.values(), e]);
     edges.set(k, e);
+    this.revision++;
     return e;
   }
 
   unlink(linkTypeName, source, target) {
     this.getLinkType(linkTypeName);
     if (!this.links.get(linkTypeName).delete(JSON.stringify([source, target]))) fail('not_found', `${linkTypeName}: ${source} -> ${target} not found`);
+    this.revision++;
+  }
+
+  /** Put back an edge removed by unlink() (undo), keeping its original createdAt. */
+  restoreLink(linkTypeName, edge) {
+    const lt = this.getLinkType(linkTypeName);
+    const edges = this.links.get(linkTypeName);
+    const k = JSON.stringify([edge.source, edge.target]);
+    if (edges.has(k)) fail('duplicate_link', `${linkTypeName}: ${edge.source} -> ${edge.target} already exists`);
+    if (!this.objects.get(lt.sourceType).has(edge.source) || !this.objects.get(lt.targetType).has(edge.target)) fail('not_found', `${linkTypeName}: endpoint missing`);
+    const e = deepFreeze({ source: edge.source, target: edge.target, createdAt: edge.createdAt });
+    this.#checkCardinality(lt, [...edges.values(), e]);
+    edges.set(k, e);
+    this.revision++;
+    return e;
   }
 
   listLinks(linkTypeName) {

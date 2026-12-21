@@ -113,6 +113,26 @@ governed definitions: a metric depends on the rows of its object type and on eac
 aggregates or filters on; a link type depends on its two object types. When a metric definition
 changes, its lineage changes with it.
 
+**Action lineage is derived the same way.** `new ActionEngine(registry, ...)` attaches itself to
+`registry.lineage` (`lineage.attachActions(engine)`), and every action node is then computed from
+its definition:
+
+- the object type it targets (`object:T -> action:X`, `targets`), any other object type a required
+  `objectRef` parameter points at (`references`), and each link type its edits use (`uses`);
+- every property it reads (preconditions, `setLinked` filters) feeds the action
+  (`object:T#p -> action:X`, `reads`);
+- every property it writes that it does not also read is produced by the action
+  (`action:X -> object:T#p`, `writes`), so `impact('action:X')` shows the fields it changes and
+  `provenance('object:T#p')` shows the action and its inputs;
+- a property the same action both reads and writes (a status tested in a precondition and then
+  set) is recorded as an input (`reads_writes`) only, so a read-modify-write never becomes a
+  two-way loop.
+
+Derived action edges are not stored and are not explicit edges: `listEdges()` still lists only
+the edges recorded with `addEdge`. Explicit edges may still be added around an action (for
+example `action:X -> consumer:audit.stream` or `object:T#p -> action:X` as a consumer); impact
+analysis deduplicates them against the derived ones.
+
 Object vs field level: an object node contains its property nodes, so impact from an object (or
 from a table feeding it) reaches every property. A property inherits its object's explicit
 edges (a consumer reading the whole `Session` reads `Session.status`) but not the object's
@@ -125,8 +145,9 @@ row-set dependency (an unfiltered count depends on no single property).
   includes the sources of its fields.
 - `outgoing(node)` / `incoming(node)` return single-hop neighbours.
 
-Governance: a property cannot be dropped from its object type while a lineage edge or a metric
-still uses it (`incompatible_change`). Lineage is saved in the registry state (`state.lineage`).
+Governance: a property cannot be dropped from its object type while a lineage edge, a metric or
+an action definition still uses it (`incompatible_change`). Lineage is saved in the registry state
+(`state.lineage`).
 On load, every edge is added again through the same checks, so a dangling or cyclic edge in an
 edited file is refused. Snapshots written before lineage existed still load, with an empty graph.
 
@@ -208,13 +229,101 @@ Seeded roles:
 
 | Role | Permissions |
 | --- | --- |
-| `security_admin` | Revoke and disable on any account, read personal data, write the status columns |
-| `access_admin` | `grant_role` on any account |
-| `member` | Revoke own sessions only |
-| `agent_readonly` | Nothing |
+| `security_admin` | Revoke and disable on any account, read personal data, write the status columns, query and aggregate everything, read lineage |
+| `access_admin` | `grant_role` on any account; query Identity, Account, Role, Organization |
+| `member` | Revoke own sessions only; query own Account, Session, Credential, LoginAttempt rows |
+| `agent_readonly` | Query and aggregate everything except `personal` properties, read lineage; no actions |
 
-Lineage `action:` nodes are not yet derived from action definitions. Record them as explicit
-edges for now.
+Lineage of the seeded `action:` nodes is derived from their definitions (see the lineage section
+above); explicit edges can add consumers downstream of an action when needed.
+
+## Query engine (`tools/ontology/query.mjs`)
+
+`new QueryEngine(registry, { policy })` answers reads for people and agents. It uses the same
+`Policy` as actions. Every call takes a principal first.
+
+| Call | Does |
+| --- | --- |
+| `get(p, type, id)` | One object, redacted. Missing and hidden objects both give `not_found` |
+| `search(p, { objectType, filter, orderBy, limit, offset })` | Filtered, ordered, paged search. Returns `{ total, items, nextOffset }` |
+| `neighbors(p, { from, linkTypes, direction, limit })` | Objects one link away |
+| `traverse(p, { from, maxDepth, linkTypes, direction, targetType, limit })` | Breadth-first expansion. Each object appears once, at its shortest depth, with its path |
+| `paths(p, { from, to, maxDepth, linkTypes, direction, limit })` | Every simple path between two objects, shortest first |
+| `aggregate(p, { metric, groupBy, filter })` | A governed metric, grouped by properties |
+
+- `from` and `to` are `{ objectType, id }`. `direction` is `out` (source to target), `in` or
+  `both` (the default). Link types with `directional: false` are followed either way.
+- Filters use the metric filter clauses (`eq ne in gt gte lt lte exists`). Malformed queries give
+  `invalid_query`.
+- Limits: `limit` up to 500 for search (default 50) and 1000 for traversal. `maxDepth` runs 1
+  to 6. `paths` returns at most 100 paths. A traversal that expands more than 100 000 edges
+  fails with `query_too_large`. The agent surface adds `unknown_tool`, `invalid_request`, `unauthenticated`,
+`payload_too_large`, `unsupported_media_type`, `method_not_allowed` and `internal_error`.
+- Ordering is deterministic. `orderBy` comes first, then the primary key, and missing values
+  sort last.
+
+Policy:
+
+- Reading type `T` needs `query:T`. Row rules whose permission covers `query:T` hide rows. In the
+  seeded policy, a principal without `scope:read_any_account` sees only rows for its own
+  `accountId`. Traversal never passes through hidden objects or through types the principal
+  cannot query.
+- Results are redacted with `policy.redact()`. Filtering, ordering or grouping on a property the
+  principal cannot read is refused with `policy_denied`, so a filter cannot be used to probe a
+  hidden value.
+- `aggregate` needs `metric:<name>`. Rows the principal cannot see are left out of the count.
+  Extra filters can only narrow the metric's canonical filter.
+
+Indexes: link adjacency and per-property equality indexes (used for `eq` and `in` filters) are
+built on first use. They are dropped whenever `registry.revision` changes. Every object or link
+write bumps the revision, including action commits and undos, so a query never reads a stale
+index. The engine reads the live registry, so it works the same on a registry loaded with
+`loadOntology`.
+
+## Agent surface (`tools/ontology/agent.mjs`)
+
+`new OntologyAgentSurface({ registry, query, actions, onCommit? })` exposes the ontology to AI
+agents as MCP-style tools (`{ name, description, inputSchema }` with JSON Schema inputs):
+
+| Tool | Does | Needs |
+| --- | --- | --- |
+| `ontology_describe` | object types (readable properties only), link types between visible types, metrics, runnable actions with parameter schemas | nothing (filtered) |
+| `ontology_get` / `ontology_search` | one object / filtered, ordered, paged search | `query:<Type>` |
+| `ontology_neighbors` / `ontology_traverse` / `ontology_paths` | link traversal | `query:<Type>` |
+| `ontology_metric` | governed metric with group-by | `metric:<name>` |
+| `ontology_impact` / `ontology_provenance` | lineage downstream / upstream | `lineage:read` |
+| `ontology_action` | run an action, `dryRun: true` to plan only | the action's permission |
+
+`listTools(principal)` returns only the tools that principal can use. `callTool(principal, name,
+args)` never throws for ontology errors: it returns `{ ok: true, result }` or
+`{ ok: false, error: { code, message, audit? } }` (`audit` = seq/hash/outcome of the audit entry
+written for a denied or rejected action). Unexpected errors come back as `internal_error` with no
+message. The surface adds no privileges: every call runs through the same QueryEngine and
+ActionEngine checks (row/column policy, redaction, preconditions, dry-run, hash-chained audit).
+Results are plain JSON copies. `onCommit(result)` runs after each committed (never dry-run)
+action, for example to `saveOntology` the registry; if it throws, the action stays committed and
+audited and the caller gets `internal_error`.
+
+`createOntologyHttpHandler(surface, { authenticate, prefix = '/ontology', maxBodyBytes = 64 KiB })`
+returns a Node `(req, res)` handler that resolves `false` for paths outside the prefix:
+
+```
+GET  /ontology/tools                     tools for the caller
+POST /ontology/tools/{name}              body = tool arguments
+GET  /ontology/schema                    ontology_describe
+GET  /ontology/objects/{Type}/{id}       ontology_get
+POST /ontology/search                    ontology_search
+POST /ontology/metrics/{name}            body { groupBy?, filter? }
+POST /ontology/actions/{name}[?dryRun=1] body = action parameters
+```
+
+`authenticate(req)` is required and must return a principal or null (401); there is no anonymous
+mode. POST bodies must be `application/json` (415), at most `maxBodyBytes` (413), and a JSON
+object (400). Other methods get 405. Error codes map to statuses with `statusForCode`:
+`policy_denied` 403, `not_found`/`unknown_tool` 404, `precondition_failed` and write conflicts 409,
+`query_too_large` 422, invalid input 400, anything else 500. Responses carry `cache-control:
+no-store` and `x-content-type-options: nosniff`. The seeded `agent_readonly` and `security_admin`
+roles hold `lineage:read`.
 
 ## Extending
 
@@ -223,9 +332,19 @@ a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `co
 `invalid_definition`, `secret_property`, `incompatible_change`, `deprecated`, `not_found`,
 `invalid_object`, `duplicate_link`, `cardinality`, `invalid_query`, `invalid_snapshot`,
 `write_failed`, `invalid_lineage`, `duplicate_lineage`, `lineage_cycle`, `invalid_policy`,
-`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`.
+`invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`,
+`query_too_large`.
+
+## Running the service
+
+`tools/ontology/service.mjs` serves the agent HTTP surface as its own process, bound to `127.0.0.1` only:
+
+    ONTOLOGY_DATA_DIR=/var/lib/cumulus-id/ontology ONTOLOGY_PRINCIPALS_FILE=/etc/cumulus-id/ontology-principals.json \
+      node tools/ontology/service.mjs        # ONTOLOGY_PORT, default 8788
+
+- First start seeds the domain and writes `ontology.json` (mode 0600, atomic); later starts load it. Committed actions save it; the hash-chained audit log is `audit.jsonl` and must verify at start.
+- Callers send `Authorization: Bearer <token>`. The principals file holds only `tokenSha256` (64 hex) plus `id`, `roles`, `attributes`; tokens are compared in constant time and anything else gets 401. Put nginx with TLS in front; it is not wired into `scripts/setup.sh`.
 
 ## Still to build
 
-Search and multi-hop link traversal (query engine), an agent surface (MCP-style tool descriptors /
-HTTP) over queries and actions, and lineage derived from action definitions.
+Mounting the handler inside the issuer's own session auth: the issuer app is a pinned external build, so the service above authenticates with its own bearer tokens until the issuer exposes a session check.

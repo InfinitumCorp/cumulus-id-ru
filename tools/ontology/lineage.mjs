@@ -21,6 +21,16 @@
 // (a consumer that reads the whole Session reads Session.status), but not the
 // object's derived row-set dependencies (an unfiltered count does not depend
 // on any single property).
+//
+// Action nodes are derived live from the ActionEngine definitions attached
+// with attachActions() (ActionEngine does this itself): an action is fed by
+// the object types it targets or references and the link types it uses; a
+// property the action only reads feeds the action (object:T#p -> action:X),
+// and a property the action writes is produced by it (action:X -> object:T#p).
+// A property that the same action both reads and writes (a status it tests
+// in a precondition and sets) is recorded as an input only, so a read-modify-
+// write never becomes a two-way loop. When an action definition changes its
+// derived lineage changes with it, like metrics and links.
 
 const NODE = /^(source|transform|object|link|metric|action|consumer):([A-Za-z0-9_.\-]{1,128})(?:#([A-Za-z0-9_.\-]{1,128}))?$/;
 const FIELD_KINDS = new Set(['source', 'transform', 'object']);
@@ -45,10 +55,100 @@ const usedProps = (m) => [...new Set([...(m.property ? [m.property] : []), ...m.
 
 export class LineageGraph {
   /** @param {import('./registry.mjs').OntologyRegistry} registry */
+  #actionCache = null;
+
   constructor(registry) {
     this.registry = registry;
     this.edges = new Map(); // key -> { from, to, description?, actor, at }
     this.log = []; // append-only: { op: 'add'|'remove', from, to, actor, at }
+    this.actionSources = new Set(); // ActionEngines whose definitions feed action lineage
+  }
+
+  /**
+   * Attach a source of action definitions (anything with listActionTypes(),
+   * e.g. an ActionEngine). Lineage of action nodes is then derived live from
+   * those definitions. Returns a function that detaches it again.
+   */
+  attachActions(source) {
+    if (!source || typeof source.listActionTypes !== 'function') fail('invalid_lineage', 'attachActions needs a source with listActionTypes()');
+    this.actionSources.add(source);
+    return () => this.actionSources.delete(source);
+  }
+
+  /** All attached action definitions by name (the latest registration wins). */
+  actionDefs() {
+    const map = new Map();
+    for (const s of this.actionSources) for (const d of s.listActionTypes()) map.set(d.name, d);
+    return map;
+  }
+
+  /** Derived action lineage: Map<actionName, { out: [{node, relation}], in: [{node, relation}] }>. */
+  #actionEdges() {
+    const defs = this.actionDefs();
+    const sig = [...defs.values()].map((d) => `${d.name}@${d.hash ?? d.version ?? ''}`).join('|');
+    if (this.#actionCache?.sig === sig) return this.#actionCache.map;
+    const map = new Map();
+    const slot = (name) => {
+      if (!map.has(name)) map.set(name, { out: [], in: [] });
+      return map.get(name);
+    };
+    const add = (name, side, node, relation) => {
+      const list = slot(name)[side];
+      if (!list.some((x) => x.node === node)) list.push({ node, relation });
+    };
+    const r = this.registry;
+    for (const def of defs.values()) {
+      const reads = new Map(), writes = new Map(), links = new Set(), objects = new Map();
+      objects.set(def.objectType, 'targets');
+      for (const p of Object.values(def.parameters ?? {})) {
+        if (p?.type === 'objectRef' && p.objectType !== def.objectType) objects.set(p.objectType, 'references');
+      }
+      const touch = (m, type, prop) => { const k = `${type}\u0000${prop}`; if (!m.has(k)) m.set(k, { type, prop }); };
+      for (const f of def.preconditions ?? []) touch(reads, def.objectType, f.property);
+      for (const e of def.edits ?? []) {
+        if (e.op === 'set') touch(writes, def.objectType, e.property);
+        else if (e.op === 'setLinked') {
+          const lt = r.linkTypes.get(e.linkType);
+          if (!lt) continue;
+          links.add(lt.name);
+          for (const f of e.where ?? []) touch(reads, lt.targetType, f.property);
+          for (const k of Object.keys(e.set ?? {})) touch(writes, lt.targetType, k);
+        } else if (e.op === 'link' || e.op === 'unlink') {
+          const lt = r.linkTypes.get(e.linkType);
+          if (lt) links.add(lt.name);
+        }
+      }
+      for (const [type, relation] of objects) add(def.name, 'in', `object:${type}`, relation);
+      for (const l of links) add(def.name, 'in', `link:${l}`, 'uses');
+      for (const k of new Set([...reads.keys(), ...writes.keys()])) {
+        const { type, prop } = reads.get(k) ?? writes.get(k);
+        const node = `object:${type}#${prop}`;
+        // Written-only fields are outputs of the action; read (or read+write) fields are inputs.
+        if (writes.has(k) && !reads.has(k)) add(def.name, 'out', node, 'writes');
+        else add(def.name, 'in', node, writes.has(k) ? 'reads_writes' : 'reads');
+      }
+    }
+    this.#actionCache = { sig, map };
+    return map;
+  }
+
+  /** Derived edges leaving/entering an action node, or feeding from a node into an action. */
+  #actionNeighbours(node, direction) {
+    const map = this.#actionEdges();
+    if (!map.size) return [];
+    const out = [];
+    const p = parseNode(node);
+    if (p.kind === 'action') {
+      for (const x of map.get(p.name)?.[direction === 'out' ? 'out' : 'in'] ?? []) out.push({ node: x.node, relation: x.relation });
+      return out;
+    }
+    // Other nodes: an action's `in` edge node -> action is outgoing from node;
+    // an action's `out` edge action -> node is incoming to node.
+    const side = direction === 'out' ? 'in' : 'out';
+    for (const [name, g] of map) {
+      for (const x of g[side]) if (x.node === node) out.push({ node: `action:${name}`, relation: x.relation });
+    }
+    return out;
   }
 
   /** Throws unless node is well formed and, for ontology nodes, defined. */
@@ -103,13 +203,17 @@ export class LineageGraph {
     return [...this.edges.values()].sort((a, b) => (edgeKey(a.from, a.to) < edgeKey(b.from, b.to) ? -1 : 1));
   }
 
-  /** True if any explicit edge references object type `type` (optionally one property). */
+  /** True if any explicit edge or attached action definition references object type `type` (optionally one property). */
   references(type, prop) {
     const hit = (n) => {
       const p = parseNode(n);
       return p.kind === 'object' && p.name === type && (prop === undefined || p.field === prop);
     };
-    return [...this.edges.values()].some((e) => hit(e.from) || hit(e.to));
+    if ([...this.edges.values()].some((e) => hit(e.from) || hit(e.to))) return true;
+    for (const g of this.#actionEdges().values()) {
+      for (const x of [...g.in, ...g.out]) if (hit(x.node)) return true;
+    }
+    return false;
   }
 
   /** Would `goal` (or a field of it, or its parent) be downstream of `start`? */
@@ -146,6 +250,7 @@ export class LineageGraph {
     if ((p.kind === 'source' || p.kind === 'transform') && !p.field) {
       for (const e of this.edges.values()) if (parseNode(e.from).parent === node) out.push({ node: e.from, relation: 'contains' });
     }
+    for (const x of this.#actionNeighbours(node, 'out')) out.push(x);
     return dedupe(out);
   }
 
@@ -169,6 +274,7 @@ export class LineageGraph {
       inc.push({ node: `object:${l.sourceType}`, relation: 'endpoint_of' });
       if (l.targetType !== l.sourceType) inc.push({ node: `object:${l.targetType}`, relation: 'endpoint_of' });
     }
+    for (const x of this.#actionNeighbours(node, 'in')) inc.push(x);
     return dedupe(inc);
   }
 
