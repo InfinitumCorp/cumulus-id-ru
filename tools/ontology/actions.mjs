@@ -290,6 +290,8 @@ export class ActionEngine {
     this.policy = policy instanceof Policy ? policy : new Policy(registry, policy ?? {});
     this.audit = audit ?? new AuditLog();
     this.actionTypes = new Map();
+    // Lineage of action nodes is derived live from these definitions.
+    registry?.lineage?.attachActions?.(this);
   }
 
   // ---- definitions -------------------------------------------------------

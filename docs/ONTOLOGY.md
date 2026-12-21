@@ -113,6 +113,26 @@ governed definitions: a metric depends on the rows of its object type and on eac
 aggregates or filters on; a link type depends on its two object types. When a metric definition
 changes, its lineage changes with it.
 
+**Action lineage is derived the same way.** `new ActionEngine(registry, ...)` attaches itself to
+`registry.lineage` (`lineage.attachActions(engine)`), and every action node is then computed from
+its definition:
+
+- the object type it targets (`object:T -> action:X`, `targets`), any other object type a required
+  `objectRef` parameter points at (`references`), and each link type its edits use (`uses`);
+- every property it reads (preconditions, `setLinked` filters) feeds the action
+  (`object:T#p -> action:X`, `reads`);
+- every property it writes that it does not also read is produced by the action
+  (`action:X -> object:T#p`, `writes`), so `impact('action:X')` shows the fields it changes and
+  `provenance('object:T#p')` shows the action and its inputs;
+- a property the same action both reads and writes (a status tested in a precondition and then
+  set) is recorded as an input (`reads_writes`) only, so a read-modify-write never becomes a
+  two-way loop.
+
+Derived action edges are not stored and are not explicit edges: `listEdges()` still lists only
+the edges recorded with `addEdge`. Explicit edges may still be added around an action (for
+example `action:X -> consumer:audit.stream` or `object:T#p -> action:X` as a consumer); impact
+analysis deduplicates them against the derived ones.
+
 Object vs field level: an object node contains its property nodes, so impact from an object (or
 from a table feeding it) reaches every property. A property inherits its object's explicit
 edges (a consumer reading the whole `Session` reads `Session.status`) but not the object's
@@ -125,8 +145,9 @@ row-set dependency (an unfiltered count depends on no single property).
   includes the sources of its fields.
 - `outgoing(node)` / `incoming(node)` return single-hop neighbours.
 
-Governance: a property cannot be dropped from its object type while a lineage edge or a metric
-still uses it (`incompatible_change`). Lineage is saved in the registry state (`state.lineage`).
+Governance: a property cannot be dropped from its object type while a lineage edge, a metric or
+an action definition still uses it (`incompatible_change`). Lineage is saved in the registry state
+(`state.lineage`).
 On load, every edge is added again through the same checks, so a dangling or cyclic edge in an
 edited file is refused. Snapshots written before lineage existed still load, with an empty graph.
 
@@ -213,8 +234,8 @@ Seeded roles:
 | `member` | Revoke own sessions only; query own Account, Session, Credential, LoginAttempt rows |
 | `agent_readonly` | Query and aggregate everything except `personal` properties, read lineage; no actions |
 
-Lineage `action:` nodes are not yet derived from action definitions. Record them as explicit
-edges for now.
+Lineage of the seeded `action:` nodes is derived from their definitions (see the lineage section
+above); explicit edges can add consumers downstream of an action when needed.
 
 ## Query engine (`tools/ontology/query.mjs`)
 
@@ -316,5 +337,4 @@ a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `co
 
 ## Still to build
 
-Lineage derived from action definitions (action -> edited object fields), and mounting the HTTP
-handler in the deployed issuer behind its real session authentication.
+Mounting the HTTP handler in the deployed issuer behind its real session authentication.
