@@ -143,3 +143,16 @@ test('service: a pre-existing group/world-readable data dir is tightened to 0700
   createOntologyService({ dataDir: data, principals: loadPrincipals(doc()) });
   assert.equal(statSync(data).mode & 0o777, 0o700);
 });
+
+test('service fallback 404 response carries nosniff and no-store headers', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-hdr-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/nowhere`);
+  assert.equal(r.status, 404);
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+});

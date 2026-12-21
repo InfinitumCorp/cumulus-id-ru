@@ -92,10 +92,10 @@ export async function startOntologyService({ dataDir, principalsFile, port = 0 }
     try {
       if (await handler(req, res)) return;
     } catch {
-      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
       return res.end('{"error":"internal_error"}');
     }
-    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end('{"error":"not_found"}');
   });
   // Slow-client limits: bound header/body time and keep-alive so idle sockets cannot pile up.
