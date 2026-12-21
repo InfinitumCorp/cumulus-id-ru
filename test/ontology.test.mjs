@@ -220,5 +220,6 @@ test('timestamp rejects impossible calendar dates', () => {
   assert.throws(mk('2026-02-31T00:00:00Z'), code('invalid_object'));
   assert.throws(mk('2026-04-31T00:00:00Z'), code('invalid_object'));
   assert.throws(mk('2027-02-29T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2026-01-01T24:00:00Z'), code('invalid_object')); // hour 24 rolls into the next day
   assert.doesNotThrow(mk('2028-02-29T00:00:00Z'));
 });
