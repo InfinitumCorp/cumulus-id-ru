@@ -234,6 +234,14 @@ export class LineageGraph {
       if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || !NODE.test(l.from) || !NODE.test(l.to)
         || typeof l.actor !== 'string' || !ACTOR.test(l.actor) || typeof l.at !== 'string' || !isTs(l.at) || Object.keys(l).length !== 5) bad('bad log entry');
     }
+    // The audit log must replay to exactly the edge set (add/remove in order).
+    const live = new Set();
+    for (const l of state.log) {
+      const k = edgeKey(l.from, l.to);
+      if (l.op === 'add') { if (live.has(k)) bad(`log adds ${l.from} -> ${l.to} twice`); live.add(k); }
+      else if (!live.delete(k)) bad(`log removes ${l.from} -> ${l.to} which is not live`);
+    }
+    if (live.size !== this.edges.size || [...live].some((k) => !this.edges.has(k))) bad('log does not replay to the recorded edges');
     this.log = state.log.map((l) => Object.freeze({ op: l.op, from: l.from, to: l.to, actor: l.actor, at: l.at }));
   }
 }

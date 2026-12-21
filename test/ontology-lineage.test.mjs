@@ -226,3 +226,17 @@ test('lineage: maxDepth must be an integer within 1..64 for impact and provenanc
   assert.doesNotThrow(() => r.lineage.impact('object:Session', { maxDepth: 64 }));
   assert.doesNotThrow(() => r.lineage.provenance('object:Session', { maxDepth: 1 }));
 });
+
+test('lineage: a snapshot whose log does not replay to its edges is refused', () => {
+  const r = pipeline();
+  const base = JSON.parse(JSON.stringify(r.exportState()));
+  const dropped = JSON.parse(JSON.stringify(base));
+  dropped.lineage.log.pop(); // an edge with no log entry
+  assert.throws(() => OntologyRegistry.fromState(dropped), code('invalid_snapshot'));
+  const phantom = JSON.parse(JSON.stringify(base));
+  phantom.lineage.log.push({ ...phantom.lineage.log[0], op: 'remove' }); // removes a live edge the snapshot still lists
+  assert.throws(() => OntologyRegistry.fromState(phantom), code('invalid_snapshot'));
+  const dup = JSON.parse(JSON.stringify(base));
+  dup.lineage.log.push({ ...dup.lineage.log[0] }); // adds the same edge twice
+  assert.throws(() => OntologyRegistry.fromState(dup), code('invalid_snapshot'));
+});
