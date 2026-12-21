@@ -120,3 +120,15 @@ test('principals file that is group/world-writable is refused', async () => {
   chmodSync(f, 0o600);
   assert.doesNotThrow(() => assertPrincipalsFileMode(f));
 });
+
+test('principals file must be a regular file of sane size', async () => {
+  const { assertPrincipalsFileMode } = await import('../tools/ontology/service.mjs');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'ontp-'));
+  assert.throws(() => assertPrincipalsFileMode(dir), /regular file/);
+  const big = join(dir, 'big.json');
+  writeFileSync(big, 'x'.repeat(1_048_577), { mode: 0o600 });
+  assert.throws(() => assertPrincipalsFileMode(big), /too large/);
+});

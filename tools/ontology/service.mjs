@@ -75,8 +75,11 @@ export function createOntologyService({ dataDir, principals, now } = {}) {
 /** Start the service on 127.0.0.1 (never another interface). Resolves to the http.Server. */
 /** Refuse a principals file that group/other users can write (it controls who may run actions). */
 export function assertPrincipalsFileMode(file) {
+  const st = statSync(file);
+  if (!st.isFile()) throw new Error('principals file must be a regular file');
+  if (st.size > 1_048_576) throw new Error('principals file is too large');
   if (process.platform === 'win32') return;
-  if (statSync(file).mode & 0o022) throw new Error('principals file must not be group- or world-writable');
+  if (st.mode & 0o022) throw new Error('principals file must not be group- or world-writable');
 }
 
 export async function startOntologyService({ dataDir, principalsFile, port = 0 } = {}) {
