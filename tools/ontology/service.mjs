@@ -1,0 +1,99 @@
+// Standalone ontology service: loads (or seeds) the persisted ontology, opens the
+// hash-chained audit log and serves the agent HTTP surface on loopback only.
+//
+// Authentication: callers send "Authorization: Bearer <token>". The principals file
+// (JSON) holds only the SHA-256 of each token, never the token itself:
+//   { "principals": [ { "tokenSha256": "<64 hex>", "id": "agent:copilot", "roles": ["agent_readonly"], "attributes": {} } ] }
+// Tokens are compared in constant time; unknown, malformed or missing tokens get 401.
+// See docs/ONTOLOGY.md ("Running the service").
+import { createServer } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { OntologyRegistry } from './registry.mjs';
+import { QueryEngine } from './query.mjs';
+import { ActionEngine, AuditLog, normalizePrincipal } from './actions.mjs';
+import { OntologyAgentSurface, createOntologyHttpHandler } from './agent.mjs';
+import { saveOntology, loadOntology } from './persistence.mjs';
+import { seedDomain, seedDomainActions, seedDomainLineage, DOMAIN_POLICY } from './domain.mjs';
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const TOKEN = /^[A-Za-z0-9._~+/=-]{16,512}$/;
+
+/** Parse the principals document into a Map(tokenSha256 -> frozen principal). */
+export function loadPrincipals(text) {
+  let doc;
+  try { doc = JSON.parse(text); } catch { throw new TypeError('principals file is not JSON'); }
+  if (!doc || !Array.isArray(doc.principals)) throw new TypeError('principals file needs a "principals" array');
+  const map = new Map();
+  for (const entry of doc.principals) {
+    const hash = String(entry?.tokenSha256 ?? '').toLowerCase();
+    if (!HEX64.test(hash)) throw new TypeError('each principal needs a 64-hex tokenSha256');
+    if (map.has(hash)) throw new TypeError('duplicate tokenSha256');
+    map.set(hash, normalizePrincipal({ id: entry.id, roles: entry.roles, attributes: entry.attributes }));
+  }
+  return map;
+}
+
+/** authenticate(req) -> principal | null, from a bearer token. */
+export function bearerAuthenticator(principals) {
+  const entries = [...principals].map(([hash, p]) => [Buffer.from(hash, 'hex'), p]);
+  return (req) => {
+    const m = /^Bearer ([^\s]+)$/.exec(String(req.headers.authorization ?? ''));
+    if (!m || !TOKEN.test(m[1])) return null;
+    const digest = createHash('sha256').update(m[1]).digest();
+    let found = null;
+    for (const [hash, p] of entries) if (timingSafeEqual(hash, digest)) found = p; // no early exit
+    return found;
+  };
+}
+
+/**
+ * Build the service pieces. dataDir holds ontology.json and audit.jsonl.
+ * Returns { registry, surface, audit, handler, save }.
+ */
+export function createOntologyService({ dataDir, principals, now } = {}) {
+  if (!dataDir || typeof dataDir !== 'string') throw new TypeError('dataDir is required');
+  if (!(principals instanceof Map) || principals.size === 0) throw new TypeError('at least one principal is required');
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const file = join(dataDir, 'ontology.json');
+  const opts = now ? { now } : {};
+  let registry = loadOntology(file, opts);
+  if (!registry) {
+    registry = seedDomainLineage(seedDomain(new OntologyRegistry(opts)));
+    saveOntology(file, registry);
+  }
+  const audit = AuditLog.open(join(dataDir, 'audit.jsonl'));
+  const actions = seedDomainActions(new ActionEngine(registry, { policy: DOMAIN_POLICY, audit }));
+  const query = new QueryEngine(registry, { policy: actions.policy });
+  const save = () => saveOntology(file, registry);
+  const surface = new OntologyAgentSurface({ registry, query, actions, onCommit: save });
+  const handler = createOntologyHttpHandler(surface, { authenticate: bearerAuthenticator(principals) });
+  return { registry, surface, audit, handler, save };
+}
+
+/** Start the service on 127.0.0.1 (never another interface). Resolves to the http.Server. */
+export async function startOntologyService({ dataDir, principalsFile, port = 0 } = {}) {
+  const principals = loadPrincipals(readFileSync(principalsFile, 'utf8'));
+  const { handler } = createOntologyService({ dataDir, principals });
+  const server = createServer(async (req, res) => {
+    try {
+      if (await handler(req, res)) return;
+    } catch {
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end('{"error":"internal_error"}');
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end('{"error":"not_found"}');
+  });
+  await new Promise((ok, bad) => { server.once('error', bad); server.listen(port, '127.0.0.1', ok); });
+  return server;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const dataDir = process.env.ONTOLOGY_DATA_DIR;
+  const principalsFile = process.env.ONTOLOGY_PRINCIPALS_FILE;
+  if (!dataDir || !principalsFile) { console.error('set ONTOLOGY_DATA_DIR and ONTOLOGY_PRINCIPALS_FILE'); process.exit(2); }
+  const server = await startOntologyService({ dataDir, principalsFile, port: Number(process.env.ONTOLOGY_PORT ?? 8788) });
+  console.log(`ontology service on 127.0.0.1:${server.address().port}`);
+}

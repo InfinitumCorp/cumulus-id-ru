@@ -335,6 +335,16 @@ a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `co
 `invalid_principal`, `invalid_parameters`, `policy_denied`, `precondition_failed`, `invalid_audit`,
 `query_too_large`.
 
+## Running the service
+
+`tools/ontology/service.mjs` serves the agent HTTP surface as its own process, bound to `127.0.0.1` only:
+
+    ONTOLOGY_DATA_DIR=/var/lib/cumulus-id/ontology ONTOLOGY_PRINCIPALS_FILE=/etc/cumulus-id/ontology-principals.json \
+      node tools/ontology/service.mjs        # ONTOLOGY_PORT, default 8788
+
+- First start seeds the domain and writes `ontology.json` (mode 0600, atomic); later starts load it. Committed actions save it; the hash-chained audit log is `audit.jsonl` and must verify at start.
+- Callers send `Authorization: Bearer <token>`. The principals file holds only `tokenSha256` (64 hex) plus `id`, `roles`, `attributes`; tokens are compared in constant time and anything else gets 401. Put nginx with TLS in front; it is not wired into `scripts/setup.sh`.
+
 ## Still to build
 
-Mounting the HTTP handler in the deployed issuer behind its real session authentication.
+Mounting the handler inside the issuer's own session auth: the issuer app is a pinned external build, so the service above authenticates with its own bearer tokens until the issuer exposes a session check.
