@@ -572,7 +572,12 @@ export const STATE_FORMAT = 'cumulus-id-ontology/1';
 function aggregate(m, ot, rows) {
   if (m.aggregation === 'count') return rows.length;
   const vals = rows.map((r) => r[m.property]).filter((v) => v !== undefined);
-  if (m.aggregation === 'count_distinct') return new Set(vals).size;
+  if (m.aggregation === 'count_distinct') {
+    if (ot.properties[m.property].type !== 'timestamp') return new Set(vals).size;
+    // Equal instants written with different UTC offsets are one distinct value.
+    const sorted = [...vals].sort((a, b) => cmp(a, b));
+    return sorted.reduce((n, v, i) => (i === 0 || cmp(sorted[i - 1], v) !== 0 ? n + 1 : n), 0);
+  }
   if (vals.length === 0) return m.aggregation === 'sum' ? 0 : null;
   switch (m.aggregation) {
     case 'sum': return vals.reduce((a, b) => a + b, 0);

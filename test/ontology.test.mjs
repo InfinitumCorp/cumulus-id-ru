@@ -304,3 +304,13 @@ test('ordered filters on string properties compare lexically even when values lo
   const [f] = r.normalizeFilter('Tag', [{ property: 'label', op: 'gt', value: '2026-01-01T00:00:00Z' }]);
   assert.equal(filterMatches({ label: '2026-01-01T03:00:00+03:00' }, f), true);
 });
+
+test('count_distinct on timestamps counts equal instants once across UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', at: '2026-12-20T09:00:00Z' });
+  r.putObject('Person', { id: '2', at: '2026-12-20T12:00:00+03:00' });
+  r.putObject('Person', { id: '3', at: '2026-12-20T09:00:00.0005Z' });
+  r.registerMetric({ name: 'instants', objectType: 'Person', aggregation: 'count_distinct', property: 'at' });
+  assert.deepEqual(r.computeMetric('instants'), [{ group: {}, value: 2 }]);
+});
