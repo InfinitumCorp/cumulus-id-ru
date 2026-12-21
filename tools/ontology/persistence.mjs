@@ -26,6 +26,8 @@ export function serializeOntology(registry) {
 /** Parse and fully validate an on-disk document. opts are passed to the registry (e.g. now). */
 export function deserializeOntology(text, opts = {}) {
   let doc;
+  // Editors on Windows prepend a UTF-8 BOM; it is not part of the JSON document.
+  if (typeof text === 'string' && text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
   try { doc = JSON.parse(text); } catch (e) { throw new OntologyError('invalid_snapshot', `ontology file is not JSON: ${e.message}`); }
   if (!doc || typeof doc !== 'object' || doc.format !== FILE_FORMAT) throw new OntologyError('invalid_snapshot', `unsupported ontology file format: ${JSON.stringify(doc?.format)}`);
   if (!doc.state || typeof doc.state !== 'object' || Array.isArray(doc.state)) throw new OntologyError('invalid_snapshot', 'ontology file has no state object');

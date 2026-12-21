@@ -141,3 +141,9 @@ test('a file without a state object is refused with an OntologyError, not a Type
     assert.throws(() => deserializeOntology(JSON.stringify(doc)), code('invalid_snapshot'));
   }
 });
+
+test('a file saved with a leading UTF-8 BOM still loads', () => {
+  const r = new OntologyRegistry();
+  assert.ok(deserializeOntology('﻿' + serializeOntology(r)));
+  assert.throws(() => deserializeOntology('﻿'), code('invalid_snapshot'));
+});
