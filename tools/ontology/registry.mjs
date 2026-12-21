@@ -120,9 +120,9 @@ function validTimestamp(v) {
   return m >= 1 && m <= 12 && d >= 1 && d <= dim;
 }
 
-function cmp(a, b) {
+function cmp(a, b, temporal = true) {
   if (typeof a === 'string' && typeof b === 'string') {
-    if (validTimestamp(a) && validTimestamp(b)) {
+    if (temporal && validTimestamp(a) && validTimestamp(b)) {
       const d = Date.parse(a) - Date.parse(b);
       if (d !== 0) return d;
       // Date.parse truncates to milliseconds; break ties on the sub-millisecond digits.
@@ -143,10 +143,10 @@ export function filterMatches(obj, f) {
     case 'eq': return v === f.value;
     case 'ne': return v !== f.value;
     case 'in': return f.value.includes(v);
-    case 'gt': return v !== undefined && cmp(v, f.value) > 0;
-    case 'gte': return v !== undefined && cmp(v, f.value) >= 0;
-    case 'lt': return v !== undefined && cmp(v, f.value) < 0;
-    case 'lte': return v !== undefined && cmp(v, f.value) <= 0;
+    case 'gt': return v !== undefined && cmp(v, f.value, f.temporal !== false) > 0;
+    case 'gte': return v !== undefined && cmp(v, f.value, f.temporal !== false) >= 0;
+    case 'lt': return v !== undefined && cmp(v, f.value, f.temporal !== false) < 0;
+    case 'lte': return v !== undefined && cmp(v, f.value, f.temporal !== false) <= 0;
     default: return false;
   }
 }
@@ -342,7 +342,7 @@ export class OntologyRegistry {
       if (!Array.isArray(vals) || vals.length === 0) fail('invalid_definition', `${where}: in needs a non-empty array`);
       for (const v of vals) checkValue(`${where}: filter ${f.property}`, p, v);
       if (['gt', 'gte', 'lt', 'lte'].includes(f.op) && !['integer', 'number', 'timestamp', 'string'].includes(p.type)) fail('invalid_definition', `${where}: ${f.op} needs an ordered property`);
-      return { property: f.property, op: f.op, value: clone(f.value) };
+      return p.type === 'string' ? { property: f.property, op: f.op, value: clone(f.value), temporal: false } : { property: f.property, op: f.op, value: clone(f.value) };
     });
   }
 

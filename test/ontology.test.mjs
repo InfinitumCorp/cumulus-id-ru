@@ -296,3 +296,11 @@ test('min/max metrics order numbers numerically and yield null with no values', 
   empty.putObject('Ev4', { id: 'x' });
   assert.deepEqual(empty.computeMetric('lo4'), [{ group: {}, value: null }]);
 });
+
+test('ordered filters on string properties compare lexically even when values look like timestamps', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Tag', primaryKey: 'id', properties: { id: { type: 'string', required: true }, label: 'string' } });
+  // As instants these are equal (03:00+03:00 == 00:00Z); as plain strings "…03:00:00+03:00" > "…00:00:00Z".
+  const [f] = r.normalizeFilter('Tag', [{ property: 'label', op: 'gt', value: '2026-01-01T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-01-01T03:00:00+03:00' }, f), true);
+});
