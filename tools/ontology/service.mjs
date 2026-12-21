@@ -86,6 +86,11 @@ export async function startOntologyService({ dataDir, principalsFile, port = 0 }
     res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end('{"error":"not_found"}');
   });
+  // Slow-client limits: bound header/body time and keep-alive so idle sockets cannot pile up.
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 15_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxConnections = 128;
   await new Promise((ok, bad) => { server.once('error', bad); server.listen(port, '127.0.0.1', ok); });
   return server;
 }
@@ -95,5 +100,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const principalsFile = process.env.ONTOLOGY_PRINCIPALS_FILE;
   if (!dataDir || !principalsFile) { console.error('set ONTOLOGY_DATA_DIR and ONTOLOGY_PRINCIPALS_FILE'); process.exit(2); }
   const server = await startOntologyService({ dataDir, principalsFile, port: Number(process.env.ONTOLOGY_PORT ?? 8788) });
+  for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => server.close(() => process.exit(0)));
   console.log(`ontology service on 127.0.0.1:${server.address().port}`);
 }

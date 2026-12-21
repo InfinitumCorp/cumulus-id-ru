@@ -88,3 +88,22 @@ test('service: real loopback server with bearer auth, action, audit and restart 
   assert.ok(!readFileSync(join(data, 'ontology.json'), 'utf8').includes(SEC));
   assert.ok(!readFileSync(join(data, 'audit.jsonl'), 'utf8').includes(SEC));
 });
+
+test('service applies slow-client limits and binds loopback only', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createHash } = await import('node:crypto');
+  const { startOntologyService } = await import('../tools/ontology/service.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'onto-lim-'));
+  const pf = join(dir, 'principals.json');
+  writeFileSync(pf, JSON.stringify({ principals: [{ tokenSha256: createHash('sha256').update('t'.repeat(24)).digest('hex'), id: 'agent:x', roles: ['agent_readonly'], attributes: {} }] }));
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pf });
+  try {
+    const assert = (await import('node:assert/strict')).default;
+    assert.equal(server.address().address, '127.0.0.1');
+    assert.equal(server.requestTimeout, 15_000);
+    assert.equal(server.headersTimeout, 10_000);
+    assert.equal(server.maxConnections, 128);
+  } finally { await new Promise((r) => server.close(r)); }
+});
