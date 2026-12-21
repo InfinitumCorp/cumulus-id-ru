@@ -256,3 +256,14 @@ test('ordered filters compare timestamps across UTC offsets, including sub-milli
   assert.equal(filterMatches({ at: '2026-01-01T02:59:59+03:00' }, lt), true);
   assert.equal(filterMatches({ at: '2026-01-01T03:00:00+03:00' }, lt), false);
 });
+
+test('timestamp rejects out-of-range seconds, minutes and UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  const mk = (at) => () => r.validateObject('Person', { id: 'p', at });
+  for (const bad of ['2026-01-01T00:00:60Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00+05:60', '2026-01-01T00:00:00', '2026-01-01 00:00:00Z']) {
+    assert.throws(mk(bad), code('invalid_object'), bad);
+  }
+  assert.doesNotThrow(mk('2026-01-01T00:00:00+23:59'));
+  assert.doesNotThrow(mk('2026-01-01T00:00:00-00:00'));
+});
