@@ -194,6 +194,12 @@ test('lineage: a snapshot whose log names a malformed node is refused', () => {
   assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
   state.lineage.log[0].from = 42;
   assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+  // an array coerces to a valid node string under RegExp.test; it must still be refused
+  state.lineage.log[0].from = [r.lineage.log[0].from];
+  assert.throws(() => OntologyRegistry.fromState(state), /bad log entry/);
+  state.lineage.log[0].from = r.lineage.log[0].from;
+  state.lineage.log[0].to = [r.lineage.log[0].to];
+  assert.throws(() => OntologyRegistry.fromState(state), /bad log entry/);
 });
 
 test('lineage: a snapshot with malformed log entries or shape is refused', () => {

@@ -231,7 +231,7 @@ export class LineageGraph {
       if (e.description !== undefined && this.edges.get(edgeKey(e.from, e.to)).description !== e.description) bad('edge description not canonical');
     }
     for (const l of state.log) {
-      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || !NODE.test(l.from) || !NODE.test(l.to)
+      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || typeof l.from !== 'string' || typeof l.to !== 'string' || !NODE.test(l.from) || !NODE.test(l.to)
         || typeof l.actor !== 'string' || !ACTOR.test(l.actor) || typeof l.at !== 'string' || !isTs(l.at) || Object.keys(l).length !== 5) bad('bad log entry');
     }
     // The audit log must replay to exactly the edge set (add/remove in order).
