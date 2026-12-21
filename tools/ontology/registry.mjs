@@ -67,7 +67,7 @@ function normMetadata(m, where) {
   if (m === undefined) return {};
   if (!plainObject(m)) fail('invalid_definition', `${where}: metadata must be an object`);
   for (const [k, v] of Object.entries(m)) {
-    if (!['string', 'number', 'boolean'].includes(typeof v)) fail('invalid_definition', `${where}: metadata.${k} must be a string, number or boolean`);
+    if (!['string', 'number', 'boolean'].includes(typeof v) || (typeof v === 'number' && !Number.isFinite(v))) fail('invalid_definition', `${where}: metadata.${k} must be a string, finite number or boolean`);
   }
   return clone(m);
 }

@@ -205,3 +205,10 @@ test('canonicalJson matches JSON semantics for undefined array slots', async () 
   assert.equal(canonicalJson([undefined, 1]), '[null,1]');
   assert.equal(canonicalJson({ b: [undefined], a: undefined }), '{"b":[null]}');
 });
+
+test('metadata rejects non-finite numbers', () => {
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => reg().registerObjectType({ ...person, metadata: { x: bad } }), code('invalid_definition'));
+  }
+  assert.doesNotThrow(() => reg().registerObjectType({ ...person, metadata: { x: 1.5 } }));
+});
