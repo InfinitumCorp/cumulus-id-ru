@@ -169,3 +169,9 @@ test('persistence: saving into a missing directory fails cleanly; loading a non-
   assert.throws(() => loadOntology(file), code('invalid_snapshot'));
   assert.throws(() => loadOntology(dir), (e) => e.code === 'EISDIR');
 });
+
+test('persistence: absurdly deep nesting is invalid_snapshot, not a stack overflow', () => {
+  const n = 200000;
+  const text = `{"format":"cumulus-id-ontology-file/1","sha256":"x","state":${'{"a":'.repeat(n)}1${'}'.repeat(n)}}`;
+  assert.throws(() => deserializeOntology(text), code('invalid_snapshot'));
+});

@@ -31,7 +31,13 @@ export function deserializeOntology(text, opts = {}) {
   try { doc = JSON.parse(text); } catch (e) { throw new OntologyError('invalid_snapshot', `ontology file is not JSON: ${e.message}`); }
   if (!doc || typeof doc !== 'object' || doc.format !== FILE_FORMAT) throw new OntologyError('invalid_snapshot', `unsupported ontology file format: ${JSON.stringify(doc?.format)}`);
   if (!doc.state || typeof doc.state !== 'object' || Array.isArray(doc.state)) throw new OntologyError('invalid_snapshot', 'ontology file has no state object');
-  if (typeof doc.sha256 !== 'string' || doc.sha256 !== digest(doc.state)) throw new OntologyError('invalid_snapshot', 'ontology file digest mismatch (corrupted or edited)');
+  let actual;
+  // Pathologically deep nesting overflows the canonicalizer's stack; that is a bad file, not a crash.
+  try { actual = digest(doc.state); } catch (e) {
+    if (e instanceof RangeError) throw new OntologyError('invalid_snapshot', 'ontology file state is nested too deeply');
+    throw e;
+  }
+  if (typeof doc.sha256 !== 'string' || doc.sha256 !== actual) throw new OntologyError('invalid_snapshot', 'ontology file digest mismatch (corrupted or edited)');
   return OntologyRegistry.fromState(doc.state, opts);
 }
 
