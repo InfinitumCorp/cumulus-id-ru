@@ -224,6 +224,7 @@ export class LineageGraph {
     for (const e of state.edges) {
       if (!e || typeof e !== 'object' || Object.keys(e).some((k) => !['from', 'to', 'description', 'actor', 'at'].includes(k))) bad('bad edge record');
       if (typeof e.at !== 'string' || !isTs(e.at)) bad('bad edge timestamp');
+      if (typeof e.actor !== 'string') bad('edge actor missing');
       try {
         this.addEdge({ from: e.from, to: e.to, description: e.description, actor: e.actor }, { at: e.at });
       } catch (err) { bad(`${e.from} -> ${e.to}: ${err.message}`); }
