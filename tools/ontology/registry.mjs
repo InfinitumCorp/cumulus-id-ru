@@ -122,7 +122,7 @@ function validTimestamp(v) {
 
 function cmp(a, b) {
   if (typeof a === 'string' && typeof b === 'string') {
-    if (ISO_TS.test(a) && ISO_TS.test(b)) return Date.parse(a) - Date.parse(b);
+    if (validTimestamp(a) && validTimestamp(b)) return Date.parse(a) - Date.parse(b);
     return a < b ? -1 : a > b ? 1 : 0;
   }
   return a - b;

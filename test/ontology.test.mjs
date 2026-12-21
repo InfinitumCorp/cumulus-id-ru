@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OntologyRegistry, OntologyError } from '../tools/ontology.mjs';
+import { OntologyRegistry, OntologyError, filterMatches } from '../tools/ontology.mjs';
 
 function clock() {
   let n = 0;
@@ -222,4 +222,14 @@ test('timestamp rejects impossible calendar dates', () => {
   assert.throws(mk('2027-02-29T00:00:00Z'), code('invalid_object'));
   assert.throws(mk('2026-01-01T24:00:00Z'), code('invalid_object')); // hour 24 rolls into the next day
   assert.doesNotThrow(mk('2028-02-29T00:00:00Z'));
+});
+
+test('ordered filters on string properties fall back to lexical order for impossible ISO-like dates', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Note', primaryKey: 'id', properties: { id: { type: 'string', required: true }, label: 'string' } });
+  r.putObject('Note', { id: 'n', label: '2026-02-31T00:00:00Z' });
+  const [f] = r.normalizeFilter('Note', [{ property: 'label', op: 'gt', value: '2026-02-30T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-02-31T00:00:00Z' }, f), true);
+  const [g] = r.normalizeFilter('Note', [{ property: 'label', op: 'lt', value: '2026-02-30T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-02-31T00:00:00Z' }, g), false);
 });
