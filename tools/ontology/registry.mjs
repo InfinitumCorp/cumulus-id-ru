@@ -390,7 +390,22 @@ export class OntologyRegistry {
     for (const { key, rows } of groups.values()) {
       out.push({ group: Object.fromEntries(groupBy.map((g, i) => [g, key[i]])), value: aggregate(m, ot, rows) });
     }
-    return out.sort((a, b) => (JSON.stringify(a.group) < JSON.stringify(b.group) ? -1 : 1));
+    // Order groups by typed value (numbers numerically, timestamps chronologically, nulls last).
+    const types = groupBy.map((g) => ot.properties[g].type);
+    const order = (x, y, t) => {
+      if (x === y) return 0;
+      if (x === null) return 1;
+      if (y === null) return -1;
+      if (typeof x === 'string' && typeof y === 'string') return cmp(x, y, t === 'timestamp');
+      return typeof x === 'boolean' ? Number(x) - Number(y) : x - y;
+    };
+    return out.sort((a, b) => {
+      for (let i = 0; i < groupBy.length; i++) {
+        const d = order(a.group[groupBy[i]], b.group[groupBy[i]], types[i]);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
   }
 
   // ---- Objects ------------------------------------------------------------

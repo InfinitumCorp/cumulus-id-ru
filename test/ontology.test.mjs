@@ -337,3 +337,15 @@ test('groupBy on a timestamp property merges equal instants across UTC offsets',
   const out = r.computeMetric('n', { groupBy: ['at'] });
   assert.deepEqual(out.map((g) => g.value).sort(), [1, 2]);
 });
+
+test('groupBy results are ordered by typed value: numbers numerically, timestamps chronologically, nulls last', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', age: 10, at: '2026-12-20T10:00:00+03:00' });
+  r.putObject('Person', { id: '2', age: 9, at: '2026-12-20T08:00:00Z' });
+  r.putObject('Person', { id: '3', age: 100 });
+  r.putObject('Person', { id: '4' });
+  r.registerMetric({ name: 'n', objectType: 'Person', aggregation: 'count' });
+  assert.deepEqual(r.computeMetric('n', { groupBy: ['age'] }).map((g) => g.group.age), [9, 10, 100, null]);
+  assert.deepEqual(r.computeMetric('n', { groupBy: ['at'] }).map((g) => g.group.at), ['2026-12-20T10:00:00+03:00', '2026-12-20T08:00:00Z', null]);
+});
