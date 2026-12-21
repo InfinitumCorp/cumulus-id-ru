@@ -584,5 +584,5 @@ function aggregate(m, ot, rows) {
 }
 
 function cmpTyped(p, a, b) {
-  return p.type === 'timestamp' ? Date.parse(a) - Date.parse(b) : a - b;
+  return p.type === 'timestamp' ? cmp(a, b) : a - b;
 }

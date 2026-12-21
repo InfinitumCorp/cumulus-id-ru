@@ -267,3 +267,14 @@ test('timestamp rejects out-of-range seconds, minutes and UTC offsets', () => {
   assert.doesNotThrow(mk('2026-01-01T00:00:00+23:59'));
   assert.doesNotThrow(mk('2026-01-01T00:00:00-00:00'));
 });
+
+test('min/max timestamp metrics break sub-millisecond ties like ordered filters', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev3', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  r.putObject('Ev3', { id: 'a', at: '2026-01-01T00:00:00.0002Z' });
+  r.putObject('Ev3', { id: 'b', at: '2026-01-01T03:00:00.0001+03:00' });
+  r.registerMetric({ name: 'first3', objectType: 'Ev3', aggregation: 'min', property: 'at' });
+  r.registerMetric({ name: 'last3', objectType: 'Ev3', aggregation: 'max', property: 'at' });
+  assert.deepEqual(r.computeMetric('first3'), [{ group: {}, value: '2026-01-01T03:00:00.0001+03:00' }]);
+  assert.deepEqual(r.computeMetric('last3'), [{ group: {}, value: '2026-01-01T00:00:00.0002Z' }]);
+});
