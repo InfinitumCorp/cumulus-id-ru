@@ -348,3 +348,5 @@ a test in `test/ontology-domain.test.mjs`. Errors are `OntologyError` with a `co
 ## Still to build
 
 Mounting the handler inside the issuer's own session auth: the issuer app is a pinned external build, so the service above authenticates with its own bearer tokens until the issuer exposes a session check.
+
+The service refuses to start when the principals file is group- or world-writable (`chmod 600` it).

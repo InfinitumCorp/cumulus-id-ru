@@ -97,7 +97,7 @@ test('service applies slow-client limits and binds loopback only', async () => {
   const { startOntologyService } = await import('../tools/ontology/service.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'onto-lim-'));
   const pf = join(dir, 'principals.json');
-  writeFileSync(pf, JSON.stringify({ principals: [{ tokenSha256: createHash('sha256').update('t'.repeat(24)).digest('hex'), id: 'agent:x', roles: ['agent_readonly'], attributes: {} }] }));
+  writeFileSync(pf, JSON.stringify({ principals: [{ tokenSha256: createHash('sha256').update('t'.repeat(24)).digest('hex'), id: 'agent:x', roles: ['agent_readonly'], attributes: {} }] }), { mode: 0o600 });
   const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pf });
   try {
     const assert = (await import('node:assert/strict')).default;
@@ -106,4 +106,17 @@ test('service applies slow-client limits and binds loopback only', async () => {
     assert.equal(server.headersTimeout, 10_000);
     assert.equal(server.maxConnections, 128);
   } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('principals file that is group/world-writable is refused', async () => {
+  const { assertPrincipalsFileMode } = await import('../tools/ontology/service.mjs');
+  const { mkdtempSync, writeFileSync, chmodSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const f = join(mkdtempSync(join(tmpdir(), 'ontp-')), 'p.json');
+  writeFileSync(f, '{}');
+  chmodSync(f, 0o666);
+  assert.throws(() => assertPrincipalsFileMode(f), /writable/);
+  chmodSync(f, 0o600);
+  assert.doesNotThrow(() => assertPrincipalsFileMode(f));
 });
