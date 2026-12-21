@@ -156,3 +156,11 @@ test('service fallback 404 response carries nosniff and no-store headers', async
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(r.headers.get('cache-control'), 'no-store');
 });
+
+test('loadPrincipals rejects two tokens sharing one principal id', () => {
+  const doc = { principals: [
+    { tokenSha256: sha('a'.repeat(20)), id: 'agent:x', roles: ['agent_readonly'] },
+    { tokenSha256: sha('b'.repeat(20)), id: 'agent:x', roles: ['agent_readonly'] },
+  ] };
+  assert.throws(() => loadPrincipals(JSON.stringify(doc)), /duplicate principal id/);
+});

@@ -26,11 +26,15 @@ export function loadPrincipals(text) {
   try { doc = JSON.parse(text); } catch { throw new TypeError('principals file is not JSON'); }
   if (!doc || !Array.isArray(doc.principals)) throw new TypeError('principals file needs a "principals" array');
   const map = new Map();
+  const ids = new Set();
   for (const entry of doc.principals) {
     const hash = String(entry?.tokenSha256 ?? '').toLowerCase();
     if (!HEX64.test(hash)) throw new TypeError('each principal needs a 64-hex tokenSha256');
     if (map.has(hash)) throw new TypeError('duplicate tokenSha256');
-    map.set(hash, normalizePrincipal({ id: entry.id, roles: entry.roles, attributes: entry.attributes }));
+    const principal = normalizePrincipal({ id: entry.id, roles: entry.roles, attributes: entry.attributes });
+    if (ids.has(principal.id)) throw new TypeError('duplicate principal id');
+    ids.add(principal.id);
+    map.set(hash, principal);
   }
   return map;
 }
