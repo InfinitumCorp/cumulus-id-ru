@@ -326,3 +326,14 @@ test('eq/ne/in filters on timestamps match equal instants across UTC offsets; st
   assert.equal(filterMatches(o, f('at', 'eq', '2026-12-20T09:00:00.0005Z')), false);
   assert.equal(filterMatches(o, f('label', 'eq', '2026-12-20T09:00:00Z')), false);
 });
+
+test('groupBy on a timestamp property merges equal instants across UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', at: '2026-12-20T09:00:00Z' });
+  r.putObject('Person', { id: '2', at: '2026-12-20T12:00:00+03:00' });
+  r.putObject('Person', { id: '3', at: '2026-12-20T09:00:00.0005Z' });
+  r.registerMetric({ name: 'n', objectType: 'Person', aggregation: 'count' });
+  const out = r.computeMetric('n', { groupBy: ['at'] });
+  assert.deepEqual(out.map((g) => g.value).sort(), [1, 2]);
+});

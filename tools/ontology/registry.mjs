@@ -135,6 +135,11 @@ function cmp(a, b, temporal = true) {
   return a - b;
 }
 
+/** Canonical key for an instant: epoch ms plus sub-millisecond digits. */
+function instantKey(t) {
+  return `${Date.parse(t)}.${((/\.(\d+)/.exec(t) || [])[1] || '').padEnd(9, '0').slice(3)}`;
+}
+
 /** Equality for filters: timestamp-typed values are equal when they are the same instant. */
 function same(a, b, f) {
   if (a === b) return true;
@@ -375,7 +380,8 @@ export class OntologyRegistry {
     for (const o of this.objects.get(m.objectType).values()) {
       if (!filters.every((f) => filterMatches(o, f))) continue;
       const key = groupBy.map((g) => o[g] ?? null);
-      const k = JSON.stringify(key);
+      // Timestamps group by instant, so equal instants in different UTC offsets share a group.
+      const k = JSON.stringify(key.map((v, i) => (ot.properties[groupBy[i]].type === 'timestamp' && validTimestamp(v) ? instantKey(v) : v)));
       if (!groups.has(k)) groups.set(k, { key, rows: [] });
       groups.get(k).rows.push(o);
     }
