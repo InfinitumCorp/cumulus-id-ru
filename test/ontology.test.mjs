@@ -233,3 +233,14 @@ test('ordered filters on string properties fall back to lexical order for imposs
   const [g] = r.normalizeFilter('Note', [{ property: 'label', op: 'lt', value: '2026-02-30T00:00:00Z' }]);
   assert.equal(filterMatches({ label: '2026-02-31T00:00:00Z' }, g), false);
 });
+
+test('ordered filters distinguish timestamps that differ below one millisecond', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  const [gt] = r.normalizeFilter('Ev', [{ property: 'at', op: 'gt', value: '2026-01-01T00:00:00.0001Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0002Z' }, gt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0001Z' }, gt), false);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0000009Z' }, gt), false);
+  const [lte] = r.normalizeFilter('Ev', [{ property: 'at', op: 'lte', value: '2026-01-01T00:00:00.0001Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.00010Z' }, lte), true);
+});

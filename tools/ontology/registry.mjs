@@ -122,7 +122,14 @@ function validTimestamp(v) {
 
 function cmp(a, b) {
   if (typeof a === 'string' && typeof b === 'string') {
-    if (validTimestamp(a) && validTimestamp(b)) return Date.parse(a) - Date.parse(b);
+    if (validTimestamp(a) && validTimestamp(b)) {
+      const d = Date.parse(a) - Date.parse(b);
+      if (d !== 0) return d;
+      // Date.parse truncates to milliseconds; break ties on the sub-millisecond digits.
+      const sub = (t) => ((/\.(\d+)/.exec(t) || [])[1] || '').padEnd(9, '0').slice(3);
+      const sa = sub(a), sb = sub(b);
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    }
     return a < b ? -1 : a > b ? 1 : 0;
   }
   return a - b;
