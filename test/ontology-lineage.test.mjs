@@ -262,3 +262,18 @@ test('lineage: a snapshot whose log disagrees with an edge actor or timestamp is
   at.lineage.log[0].at = '2020-01-01T00:00:00.000Z';
   assert.throws(() => OntologyRegistry.fromState(at), code('invalid_snapshot'));
 });
+
+test('lineage: removeEdge refuses a bad actor without touching the edge or the log', () => {
+  const r = pipeline();
+  const edge = { from: 'object:Account#status', to: 'action:disable_account' };
+  const before = r.lineage.log.length;
+  for (const actor of ['', 'bad actor', 7, null, 'x'.repeat(129)]) {
+    assert.throws(() => r.lineage.removeEdge({ ...edge, actor }), code('invalid_lineage'), `actor ${String(actor)}`);
+  }
+  assert.equal(r.lineage.log.length, before);
+  assert.ok(r.lineage.listEdges().some((e) => e.from === edge.from && e.to === edge.to));
+  r.lineage.removeEdge({ ...edge, actor: 'admin' });
+  const last = r.lineage.log.at(-1);
+  assert.deepEqual([last.op, last.from, last.to, last.actor], ['remove', edge.from, edge.to, 'admin']);
+  assert.equal(r.lineage.log.length, before + 1);
+});
