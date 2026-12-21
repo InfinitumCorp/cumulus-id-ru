@@ -72,6 +72,8 @@ test('actions: policy definitions and principals are validated', () => {
   assert.throws(() => normalizePrincipal({ id: 'has space' }), code('invalid_principal'));
   assert.throws(() => normalizePrincipal({ id: 'u', roles: ['Admin'] }), code('invalid_principal'));
   assert.throws(() => normalizePrincipal({ id: 'u', attributes: { a: { nested: 1 } } }), code('invalid_principal'));
+  assert.throws(() => normalizePrincipal({ id: 'u', attributes: { a: NaN } }), code('invalid_principal'));
+  assert.throws(() => normalizePrincipal({ id: 'u', attributes: { a: [1, Infinity] } }), code('invalid_principal'));
   assert.ok(permissionCovers('action:*', 'action:revoke_session'));
   assert.ok(permissionCovers('*', 'write:Account.status'));
   assert.ok(!permissionCovers('action:revoke', 'action:revoke_session'));
