@@ -214,3 +214,13 @@ test('lineage: a snapshot with malformed log entries or shape is refused', () =>
     assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
   }
 });
+
+test('lineage: maxDepth must be an integer within 1..64 for impact and provenance', () => {
+  const r = pipeline();
+  for (const maxDepth of [65, 1.5, NaN, Infinity, '3', null]) {
+    assert.throws(() => r.lineage.impact('object:Session', { maxDepth }), code('invalid_query'), `impact ${String(maxDepth)}`);
+    assert.throws(() => r.lineage.provenance('object:Session', { maxDepth }), code('invalid_query'), `provenance ${String(maxDepth)}`);
+  }
+  assert.doesNotThrow(() => r.lineage.impact('object:Session', { maxDepth: 64 }));
+  assert.doesNotThrow(() => r.lineage.provenance('object:Session', { maxDepth: 1 }));
+});
