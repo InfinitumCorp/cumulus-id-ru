@@ -134,3 +134,10 @@ test('persistence: a failed write leaves the previous file intact and no temp fi
   saveOntology(file, r);
   assert.equal(readFileSync(join(dir, 'ontology.json.deadbeefdeadbeef.tmp'), 'utf8'), 'x');
 });
+
+test('a file without a state object is refused with an OntologyError, not a TypeError', () => {
+  const fmt = JSON.parse(serializeOntology(new OntologyRegistry())).format;
+  for (const doc of [{ format: fmt, sha256: 'x' }, { format: fmt, sha256: 'x', state: null }, { format: fmt, sha256: 'x', state: [] }, { format: fmt, sha256: 'x', state: 'a' }]) {
+    assert.throws(() => deserializeOntology(JSON.stringify(doc)), code('invalid_snapshot'));
+  }
+});
