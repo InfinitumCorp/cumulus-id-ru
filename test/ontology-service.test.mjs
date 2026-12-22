@@ -164,3 +164,27 @@ test('loadPrincipals rejects two tokens sharing one principal id', () => {
   ] };
   assert.throws(() => loadPrincipals(JSON.stringify(doc)), /duplicate principal id/);
 });
+
+test('loadPrincipals rejects one token hash shared by two principals', () => {
+  const h = sha('c'.repeat(20));
+  const d = { principals: [
+    { tokenSha256: h, id: 'agent:a', roles: ['agent_readonly'] },
+    { tokenSha256: h, id: 'agent:b', roles: ['agent_readonly'] },
+  ] };
+  assert.throws(() => loadPrincipals(JSON.stringify(d)), /duplicate tokenSha256/);
+});
+
+test('service rejects an oversized request body with 413', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-big-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/ontology/tools/ontology_search`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${SEC}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ pad: 'x'.repeat(70 * 1024) }),
+  });
+  assert.equal(r.status, 413);
+});
