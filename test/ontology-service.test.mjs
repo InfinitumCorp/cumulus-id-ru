@@ -188,3 +188,17 @@ test('service rejects an oversized request body with 413', async (t) => {
   });
   assert.equal(r.status, 413);
 });
+
+test('service: malformed JSON body is a 4xx client error and a missing token is 401', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-bad-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const url = `http://127.0.0.1:${server.address().port}/ontology/tools/ontology_search`;
+  const bad = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${SEC}`, 'content-type': 'application/json' }, body: '{not json' });
+  assert.ok(bad.status >= 400 && bad.status < 500, `got ${bad.status}`);
+  const noTok = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(noTok.status, 401);
+});
