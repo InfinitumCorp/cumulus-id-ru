@@ -284,3 +284,17 @@ test('service: unknown path with a valid token is 404 with nosniff, never 5xx', 
   assert.ok(r.status >= 400 && r.status < 500, `got ${r.status}`);
   assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
 });
+
+test('service: empty bearer token and whitespace-only token are rejected with 401', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-empty-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const url = `http://127.0.0.1:${server.address().port}/ontology/tools/ontology_search`;
+  for (const authorization of ['Bearer ', 'Bearer    ']) {
+    const r = await fetch(url, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(r.status, 401, JSON.stringify(authorization));
+  }
+});
