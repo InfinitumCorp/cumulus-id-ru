@@ -202,3 +202,18 @@ test('service: malformed JSON body is a 4xx client error and a missing token is 
   const noTok = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(noTok.status, 401);
 });
+
+test('service: unknown action and unsupported method are 4xx and never 5xx', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-unk-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const h = { authorization: `Bearer ${SEC}`, 'content-type': 'application/json' };
+  const unk = await fetch(`${base}/ontology/actions/no_such_action`, { method: 'POST', headers: h, body: '{}' });
+  assert.ok(unk.status >= 400 && unk.status < 500, `unknown action got ${unk.status}`);
+  const del = await fetch(`${base}/ontology/schema`, { method: 'DELETE', headers: h });
+  assert.ok(del.status >= 400 && del.status < 500, `DELETE got ${del.status}`);
+});
