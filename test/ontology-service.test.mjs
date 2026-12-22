@@ -298,3 +298,12 @@ test('service: empty bearer token and whitespace-only token are rejected with 40
     assert.equal(r.status, 401, JSON.stringify(authorization));
   }
 });
+
+test('service: loadPrincipals rejects malformed entries (non-array roles, empty id, non-object entry)', () => {
+  const h = sha('another-valid-token-value-0003');
+  const mk = (p) => JSON.stringify({ principals: [p] });
+  assert.throws(() => loadPrincipals(mk({ tokenSha256: h, id: 'u:x', roles: 'security_admin' })), Error);
+  assert.throws(() => loadPrincipals(mk({ tokenSha256: h, id: '', roles: [] })), Error);
+  assert.throws(() => loadPrincipals(mk(null)), Error);
+  assert.throws(() => loadPrincipals(mk('str')), Error);
+});
