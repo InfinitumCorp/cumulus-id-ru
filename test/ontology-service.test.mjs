@@ -307,3 +307,9 @@ test('service: loadPrincipals rejects malformed entries (non-array roles, empty 
   assert.throws(() => loadPrincipals(mk(null)), Error);
   assert.throws(() => loadPrincipals(mk('str')), Error);
 });
+
+test('service: loadPrincipals rejects invalid JSON and a document without a principals array', () => {
+  assert.throws(() => loadPrincipals('{not json'), Error);
+  assert.throws(() => loadPrincipals(JSON.stringify({})), Error);
+  assert.throws(() => loadPrincipals(JSON.stringify({ principals: 'x' })), Error);
+});
