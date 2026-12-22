@@ -258,3 +258,17 @@ test('service: a wrong-but-well-formed bearer token and an agent token on a writ
   const agent = await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${AGENT}`, 'content-type': 'application/json' }, body: '{}' });
   assert.ok(agent.status < 500, `got ${agent.status}`);
 });
+
+test('service: non-Bearer Authorization schemes are rejected with 401', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-scheme-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const url = `http://127.0.0.1:${server.address().port}/ontology/tools/ontology_search`;
+  for (const authorization of [`Basic ${SEC}`, SEC, `Token ${SEC}`]) {
+    const r = await fetch(url, { method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(r.status, 401, authorization.split(' ')[0]);
+  }
+});
