@@ -217,3 +217,30 @@ test('service: unknown action and unsupported method are 4xx and never 5xx', asy
   const del = await fetch(`${base}/ontology/schema`, { method: 'DELETE', headers: h });
   assert.ok(del.status >= 400 && del.status < 500, `DELETE got ${del.status}`);
 });
+
+test('service: a denied agent action and a dry-run leave the session active and the audit chain verifiable', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-deny-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const data = join(dir, 'data');
+  const T = '2026-12-21T00:00:00.000Z';
+  const svc = createOntologyService({ dataDir: data, principals: loadPrincipals(readFileSync(pfile, 'utf8')) });
+  svc.registry.putObject('Identity', { id: 'i1', status: 'active', createdAt: T, displayName: 'Ivan' });
+  svc.registry.putObject('Account', { id: 'a1', identityId: 'i1', status: 'active', createdAt: T });
+  svc.registry.putObject('Session', { id: 's1', accountId: 'a1', status: 'active', startedAt: T, expiresAt: '2026-12-30T00:00:00.000Z' });
+  svc.save();
+  const before = svc.audit.length;
+  const server = await startOntologyService({ dataDir: data, principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (path, token) => fetch(base + path, { method: 'POST', body: JSON.stringify({ sessionId: 's1' }),
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } });
+  assert.equal((await post('/ontology/actions/revoke_session', AGENT)).status, 403);
+  assert.equal((await post('/ontology/actions/revoke_session?dryRun=1', SEC)).status, 200);
+  await new Promise((ok) => server.close(ok));
+  const again = createOntologyService({ dataDir: data, principals: loadPrincipals(readFileSync(pfile, 'utf8')) });
+  assert.equal(again.registry.getObject('Session', 's1').status, 'active');
+  assert.ok(again.audit.length >= before);
+  assert.doesNotThrow(() => AuditLog.open(join(data, 'audit.jsonl')));
+});
