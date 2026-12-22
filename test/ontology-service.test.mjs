@@ -272,3 +272,15 @@ test('service: non-Bearer Authorization schemes are rejected with 401', async (t
     assert.equal(r.status, 401, authorization.split(' ')[0]);
   }
 });
+
+test('service: unknown path with a valid token is 404 with nosniff, never 5xx', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-404-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pfile = join(dir, 'principals.json');
+  writeFileSync(pfile, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pfile });
+  t.after(() => new Promise((ok) => server.close(ok)));
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/no/such/path`, { headers: { authorization: `Bearer ${SEC}` } });
+  assert.ok(r.status >= 400 && r.status < 500, `got ${r.status}`);
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+});
