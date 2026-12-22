@@ -313,3 +313,10 @@ test('service: loadPrincipals rejects invalid JSON and a document without a prin
   assert.throws(() => loadPrincipals(JSON.stringify({})), Error);
   assert.throws(() => loadPrincipals(JSON.stringify({ principals: 'x' })), Error);
 });
+
+test('service: uppercase hex tokenSha256 is normalized and authenticates', () => {
+  const upper = JSON.stringify({ principals: [{ tokenSha256: sha(SEC).toUpperCase(), id: 'u:sec', roles: ['security_admin'] }] });
+  const auth = bearerAuthenticator(loadPrincipals(upper));
+  assert.equal(auth({ headers: { authorization: `Bearer ${SEC}` } }).id, 'u:sec');
+  assert.equal(auth({ headers: { authorization: `Bearer ${AGENT}` } }), null);
+});
