@@ -320,3 +320,17 @@ test('service: uppercase hex tokenSha256 is normalized and authenticates', () =>
   assert.equal(auth({ headers: { authorization: `Bearer ${SEC}` } }).id, 'u:sec');
   assert.equal(auth({ headers: { authorization: `Bearer ${AGENT}` } }), null);
 });
+
+test('service: server enforces slow-client limits and refuses a missing principals file', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-svc-lim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pf = join(dir, 'principals.json');
+  writeFileSync(pf, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pf });
+  t.after(() => server.close());
+  assert.equal(server.headersTimeout, 10_000);
+  assert.equal(server.requestTimeout, 15_000);
+  assert.equal(server.keepAliveTimeout, 5_000);
+  assert.equal(server.maxConnections, 128);
+  await assert.rejects(() => startOntologyService({ dataDir: join(dir, 'd2'), principalsFile: join(dir, 'missing.json') }));
+});
