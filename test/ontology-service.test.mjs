@@ -298,3 +298,39 @@ test('service: empty bearer token and whitespace-only token are rejected with 40
     assert.equal(r.status, 401, JSON.stringify(authorization));
   }
 });
+
+test('service: loadPrincipals rejects malformed entries (non-array roles, empty id, non-object entry)', () => {
+  const h = sha('another-valid-token-value-0003');
+  const mk = (p) => JSON.stringify({ principals: [p] });
+  assert.throws(() => loadPrincipals(mk({ tokenSha256: h, id: 'u:x', roles: 'security_admin' })), Error);
+  assert.throws(() => loadPrincipals(mk({ tokenSha256: h, id: '', roles: [] })), Error);
+  assert.throws(() => loadPrincipals(mk(null)), Error);
+  assert.throws(() => loadPrincipals(mk('str')), Error);
+});
+
+test('service: loadPrincipals rejects invalid JSON and a document without a principals array', () => {
+  assert.throws(() => loadPrincipals('{not json'), Error);
+  assert.throws(() => loadPrincipals(JSON.stringify({})), Error);
+  assert.throws(() => loadPrincipals(JSON.stringify({ principals: 'x' })), Error);
+});
+
+test('service: uppercase hex tokenSha256 is normalized and authenticates', () => {
+  const upper = JSON.stringify({ principals: [{ tokenSha256: sha(SEC).toUpperCase(), id: 'u:sec', roles: ['security_admin'] }] });
+  const auth = bearerAuthenticator(loadPrincipals(upper));
+  assert.equal(auth({ headers: { authorization: `Bearer ${SEC}` } }).id, 'u:sec');
+  assert.equal(auth({ headers: { authorization: `Bearer ${AGENT}` } }), null);
+});
+
+test('service: server enforces slow-client limits and refuses a missing principals file', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onto-svc-lim-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pf = join(dir, 'principals.json');
+  writeFileSync(pf, doc(), { mode: 0o600 });
+  const server = await startOntologyService({ dataDir: join(dir, 'data'), principalsFile: pf });
+  t.after(() => server.close());
+  assert.equal(server.headersTimeout, 10_000);
+  assert.equal(server.requestTimeout, 15_000);
+  assert.equal(server.keepAliveTimeout, 5_000);
+  assert.equal(server.maxConnections, 128);
+  await assert.rejects(() => startOntologyService({ dataDir: join(dir, 'd2'), principalsFile: join(dir, 'missing.json') }));
+});

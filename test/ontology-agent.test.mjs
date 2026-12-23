@@ -278,3 +278,13 @@ test('agent http: queries, metrics and actions end to end', async (t) => {
   assert.equal(reloaded.getObject('Session', 's1').status, 'revoked');
   assert.equal(reloaded.getObject('Session', 's2').status, 'active');
 });
+
+test('agent http: unauthenticated requests learn nothing about methods or routes', async (t) => {
+  const { surface } = world();
+  const call = await serve(t, surface);
+  for (const [m, p] of [['PUT', '/ontology/search'], ['DELETE', '/ontology/tools'], ['GET', '/ontology/nope'], ['POST', '/ontology/actions/revoke_session']]) {
+    const r = await call(m, p);
+    assert.equal(r.status, 401, `${m} ${p}`);
+    assert.equal(r.headers.get('allow'), null);
+  }
+});
