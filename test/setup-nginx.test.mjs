@@ -133,12 +133,14 @@ async function serve(t) {
   await new Promise((done) => probe.close(done));
 
   const written = run(t).file("cumulus-id-russia");
-  // The limits that ship. The served copy refills one token a minute instead, so that how long the
-  // requests take on a loaded machine cannot change which of them are refused.
+  // The limits that ship. The served copy refills at 10r/m (one token every 6s) so request timing
+  // during the ~250ms burst cannot refill a token, while staying fast enough that nginx's
+  // ngx_http_limit_req_account() (which starts the non-last zone cid_auth with lr->last = 0) drains
+  // its initial 1000ms excess on runners booted < 62.5s ago (rate=1r/m needs >= 62.5s uptime).
   assert.match(written, /zone=cid_auth:10m rate=1r\/s;/);
   assert.match(written, /zone=cid_mfa:10m rate=10r\/m;/);
   const config = written
-    .replace(/(zone=cid_(?:auth|mfa):10m rate=)\d+r\/[sm];/g, "$11r/m;")
+    .replace(/(zone=cid_(?:auth|mfa):10m rate=)\d+r\/[sm];/g, (_, prefix) => prefix + "10r/m;")
     .replace(/^\s*listen \[::\]:443.*$/gm, "")
     .replaceAll("listen 443 ", `listen 127.0.0.1:${port} `)
     .replace(`/etc/letsencrypt/live/${HOST}/fullchain.pem`, cert)
