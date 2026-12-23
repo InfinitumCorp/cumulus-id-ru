@@ -47,10 +47,12 @@ export const DOMAIN_OBJECT_TYPES = [
   },
   {
     name: 'Organization', primaryKey: 'id', tags: ['domain:org'],
+    description: 'A tenant organization that accounts belong to.',
     properties: { id: str(true), name: str(true), createdAt: ts(true) },
   },
   {
     name: 'Role', primaryKey: 'id', tags: ['domain:access'],
+    description: 'A named set of permissions granted to accounts.',
     properties: { id: str(true), name: str(true), description: str() },
   },
   {
