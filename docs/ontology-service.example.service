@@ -1,0 +1,22 @@
+# Example systemd unit for the ontology service (copy to /etc/systemd/system/, adjust paths/user).
+[Unit]
+Description=Cumulus ID ontology service (127.0.0.1 only)
+After=network.target
+
+[Service]
+Type=simple
+User=cumulus
+WorkingDirectory=/opt/cumulus-id-ru
+Environment=ONTOLOGY_DATA_DIR=/var/lib/cumulus-ontology
+Environment=ONTOLOGY_PRINCIPALS_FILE=/etc/cumulus-ontology/principals.json
+Environment=ONTOLOGY_PORT=8788
+ExecStart=/usr/bin/node tools/ontology/service.mjs
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/cumulus-ontology
+
+[Install]
+WantedBy=multi-user.target
