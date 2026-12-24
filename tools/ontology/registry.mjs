@@ -10,7 +10,7 @@ const PROP_NAME = /^[a-z][A-Za-z0-9_]{0,63}$/;
 const LINK_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 const METRIC_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const TAG = /^[a-z0-9][a-z0-9:_.-]{0,63}$/;
-const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_TS = /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 // The ontology describes secrets; it never stores them. A property whose
 // name looks like secret material is refused on every object type.
@@ -44,7 +44,7 @@ const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)
 
 // Canonical JSON (sorted keys) so equal definitions compare equal.
 export function canonicalJson(v) {
-  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (Array.isArray(v)) return '[' + v.map((x) => (x === undefined ? 'null' : canonicalJson(x))).join(',') + ']';
   if (v && typeof v === 'object') {
     return '{' + Object.keys(v).sort().filter((k) => v[k] !== undefined)
       .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
@@ -67,7 +67,7 @@ function normMetadata(m, where) {
   if (m === undefined) return {};
   if (!plainObject(m)) fail('invalid_definition', `${where}: metadata must be an object`);
   for (const [k, v] of Object.entries(m)) {
-    if (!['string', 'number', 'boolean'].includes(typeof v)) fail('invalid_definition', `${where}: metadata.${k} must be a string, number or boolean`);
+    if (!['string', 'number', 'boolean'].includes(typeof v) || (typeof v === 'number' && !Number.isFinite(v))) fail('invalid_definition', `${where}: metadata.${k} must be a string, finite number or boolean`);
   }
   return clone(m);
 }
@@ -105,19 +105,45 @@ function checkValue(where, prop, v) {
     case 'number': if (typeof v !== 'number' || !Number.isFinite(v)) fail('invalid_object', `${where}: expected finite number`); break;
     case 'boolean': if (typeof v !== 'boolean') fail('invalid_object', `${where}: expected boolean`); break;
     case 'timestamp':
-      if (typeof v !== 'string' || !ISO_TS.test(v) || Number.isNaN(Date.parse(v))) fail('invalid_object', `${where}: expected ISO-8601 timestamp`);
+      if (!validTimestamp(v)) fail('invalid_object', `${where}: expected ISO-8601 timestamp`);
       break;
     case 'enum': if (!prop.values.includes(v)) fail('invalid_object', `${where}: expected one of ${prop.values.join(', ')}`); break;
     default: fail('invalid_object', `${where}: unknown type`);
   }
 }
 
-function cmp(a, b) {
+/** True for a well-formed ISO-8601 timestamp whose calendar date really exists (rejects e.g. Feb 31). */
+function validTimestamp(v) {
+  if (typeof v !== 'string' || !ISO_TS.test(v) || Number.isNaN(Date.parse(v))) return false;
+  const [y, m, d] = v.slice(0, 10).split('-').map(Number);
+  const dim = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+  return m >= 1 && m <= 12 && d >= 1 && d <= dim;
+}
+
+function cmp(a, b, temporal = true) {
   if (typeof a === 'string' && typeof b === 'string') {
-    if (ISO_TS.test(a) && ISO_TS.test(b)) return Date.parse(a) - Date.parse(b);
+    if (temporal && validTimestamp(a) && validTimestamp(b)) {
+      const d = Date.parse(a) - Date.parse(b);
+      if (d !== 0) return d;
+      // Date.parse truncates to milliseconds; break ties on the sub-millisecond digits.
+      const sub = (t) => ((/\.(\d+)/.exec(t) || [])[1] || '').padEnd(9, '0').slice(3);
+      const sa = sub(a), sb = sub(b);
+      return sa < sb ? -1 : sa > sb ? 1 : 0;
+    }
     return a < b ? -1 : a > b ? 1 : 0;
   }
   return a - b;
+}
+
+/** Canonical key for an instant: epoch ms plus sub-millisecond digits. */
+function instantKey(t) {
+  return `${Date.parse(t)}.${((/\.(\d+)/.exec(t) || [])[1] || '').padEnd(9, '0').slice(3)}`;
+}
+
+/** Equality for filters: timestamp-typed values are equal when they are the same instant. */
+function same(a, b, f) {
+  if (a === b) return true;
+  return f.temporal !== false && typeof a === 'string' && typeof b === 'string' && validTimestamp(a) && validTimestamp(b) && cmp(a, b) === 0;
 }
 
 /** True if obj satisfies one normalised filter clause (see normalizeFilter). */
@@ -125,13 +151,13 @@ export function filterMatches(obj, f) {
   const v = obj[f.property];
   switch (f.op) {
     case 'exists': return f.value === false ? v === undefined : v !== undefined;
-    case 'eq': return v === f.value;
-    case 'ne': return v !== f.value;
-    case 'in': return f.value.includes(v);
-    case 'gt': return v !== undefined && cmp(v, f.value) > 0;
-    case 'gte': return v !== undefined && cmp(v, f.value) >= 0;
-    case 'lt': return v !== undefined && cmp(v, f.value) < 0;
-    case 'lte': return v !== undefined && cmp(v, f.value) <= 0;
+    case 'eq': return same(v, f.value, f);
+    case 'ne': return !same(v, f.value, f);
+    case 'in': return f.value.some((x) => same(v, x, f));
+    case 'gt': return v !== undefined && cmp(v, f.value, f.temporal !== false) > 0;
+    case 'gte': return v !== undefined && cmp(v, f.value, f.temporal !== false) >= 0;
+    case 'lt': return v !== undefined && cmp(v, f.value, f.temporal !== false) < 0;
+    case 'lte': return v !== undefined && cmp(v, f.value, f.temporal !== false) <= 0;
     default: return false;
   }
 }
@@ -329,7 +355,7 @@ export class OntologyRegistry {
       if (!Array.isArray(vals) || vals.length === 0) fail('invalid_definition', `${where}: in needs a non-empty array`);
       for (const v of vals) checkValue(`${where}: filter ${f.property}`, p, v);
       if (['gt', 'gte', 'lt', 'lte'].includes(f.op) && !['integer', 'number', 'timestamp', 'string'].includes(p.type)) fail('invalid_definition', `${where}: ${f.op} needs an ordered property`);
-      return { property: f.property, op: f.op, value: clone(f.value) };
+      return p.type === 'string' ? { property: f.property, op: f.op, value: clone(f.value), temporal: false } : { property: f.property, op: f.op, value: clone(f.value) };
     });
   }
 
@@ -359,7 +385,8 @@ export class OntologyRegistry {
       if (!filters.every((f) => filterMatches(o, f))) continue;
       if (where && !where(o)) continue;
       const key = groupBy.map((g) => o[g] ?? null);
-      const k = JSON.stringify(key);
+      // Timestamps group by instant, so equal instants in different UTC offsets share a group.
+      const k = JSON.stringify(key.map((v, i) => (ot.properties[groupBy[i]].type === 'timestamp' && validTimestamp(v) ? instantKey(v) : v)));
       if (!groups.has(k)) groups.set(k, { key, rows: [] });
       groups.get(k).rows.push(o);
     }
@@ -368,7 +395,22 @@ export class OntologyRegistry {
     for (const { key, rows } of groups.values()) {
       out.push({ group: Object.fromEntries(groupBy.map((g, i) => [g, key[i]])), value: aggregate(m, ot, rows) });
     }
-    return out.sort((a, b) => (JSON.stringify(a.group) < JSON.stringify(b.group) ? -1 : 1));
+    // Order groups by typed value (numbers numerically, timestamps chronologically, nulls last).
+    const types = groupBy.map((g) => ot.properties[g].type);
+    const order = (x, y, t) => {
+      if (x === y) return 0;
+      if (x === null) return 1;
+      if (y === null) return -1;
+      if (typeof x === 'string' && typeof y === 'string') return cmp(x, y, t === 'timestamp');
+      return typeof x === 'boolean' ? Number(x) - Number(y) : x - y;
+    };
+    return out.sort((a, b) => {
+      for (let i = 0; i < groupBy.length; i++) {
+        const d = order(a.group[groupBy[i]], b.group[groupBy[i]], types[i]);
+        if (d !== 0) return d;
+      }
+      return 0;
+    });
   }
 
   // ---- Objects ------------------------------------------------------------
@@ -505,7 +547,7 @@ export class OntologyRegistry {
       if (!plainObject(d)) fail('invalid_snapshot', `${what} must be an object`);
       const { version, createdAt, updatedAt, ...body } = d;
       if (!Number.isSafeInteger(version) || version < 1) fail('invalid_snapshot', `${what}: bad version`);
-      for (const ts of [createdAt, updatedAt]) if (typeof ts !== 'string' || !ISO_TS.test(ts)) fail('invalid_snapshot', `${what}: bad timestamp`);
+      for (const ts of [createdAt, updatedAt]) if (!validTimestamp(ts)) fail('invalid_snapshot', `${what}: bad timestamp`);
       return { version, createdAt, updatedAt, body };
     };
     const install = (map, def, m, what) => {
@@ -519,7 +561,7 @@ export class OntologyRegistry {
       const { deprecated, ...body } = m.body;
       if (r.objectTypes.has(body.name)) fail('invalid_snapshot', `duplicate object type ${body.name}`);
       if (deprecated !== undefined) {
-        if (!plainObject(deprecated) || typeof deprecated.reason !== 'string' || !deprecated.reason.trim() || typeof deprecated.at !== 'string' || !ISO_TS.test(deprecated.at) || Object.keys(deprecated).length !== 2) {
+        if (!plainObject(deprecated) || typeof deprecated.reason !== 'string' || !deprecated.reason.trim() || !validTimestamp(deprecated.at) || Object.keys(deprecated).length !== 2) {
           fail('invalid_snapshot', `${body.name}: bad deprecation record`);
         }
         deprecations.push([body.name, m]);
@@ -554,7 +596,7 @@ export class OntologyRegistry {
       const edges = r.links.get(n);
       for (const e of arr(list, `links.${n}`)) {
         if (!plainObject(e) || Object.keys(e).some((k) => !['source', 'target', 'createdAt'].includes(k))) fail('invalid_snapshot', `${n}: bad link record`);
-        if (typeof e.createdAt !== 'string' || !ISO_TS.test(e.createdAt)) fail('invalid_snapshot', `${n}: bad link timestamp`);
+        if (!validTimestamp(e.createdAt)) fail('invalid_snapshot', `${n}: bad link timestamp`);
         if (!r.objects.get(lt.sourceType).has(e.source) || !r.objects.get(lt.targetType).has(e.target)) fail('invalid_snapshot', `${n}: dangling link ${e.source} -> ${e.target}`);
         const k = JSON.stringify([e.source, e.target]);
         if (edges.has(k)) fail('invalid_snapshot', `${n}: duplicate link ${e.source} -> ${e.target}`);
@@ -566,11 +608,11 @@ export class OntologyRegistry {
     const history = arr(state.history, 'history');
     for (const h of history) {
       if (!plainObject(h) || !['objectType', 'linkType', 'metric'].includes(h.kind) || typeof h.name !== 'string' || !Number.isSafeInteger(h.version)
-        || typeof h.at !== 'string' || !ISO_TS.test(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
+        || !validTimestamp(h.at) || !['created', 'updated'].includes(h.change)) fail('invalid_snapshot', 'bad history entry');
     }
     r.history = history.map((h) => deepFreeze({ kind: h.kind, name: h.name, version: h.version, at: h.at, change: h.change }));
     // Snapshots written before lineage existed have no lineage key.
-    r.lineage.importState(state.lineage, (t) => ISO_TS.test(t) && !Number.isNaN(Date.parse(t)));
+    r.lineage.importState(state.lineage, validTimestamp);
     return r;
   }
 }
@@ -580,7 +622,12 @@ export const STATE_FORMAT = 'cumulus-id-ontology/1';
 function aggregate(m, ot, rows) {
   if (m.aggregation === 'count') return rows.length;
   const vals = rows.map((r) => r[m.property]).filter((v) => v !== undefined);
-  if (m.aggregation === 'count_distinct') return new Set(vals).size;
+  if (m.aggregation === 'count_distinct') {
+    if (ot.properties[m.property].type !== 'timestamp') return new Set(vals).size;
+    // Equal instants written with different UTC offsets are one distinct value.
+    const sorted = [...vals].sort((a, b) => cmp(a, b));
+    return sorted.reduce((n, v, i) => (i === 0 || cmp(sorted[i - 1], v) !== 0 ? n + 1 : n), 0);
+  }
   if (vals.length === 0) return m.aggregation === 'sum' ? 0 : null;
   switch (m.aggregation) {
     case 'sum': return vals.reduce((a, b) => a + b, 0);
@@ -592,5 +639,5 @@ function aggregate(m, ot, rows) {
 }
 
 function cmpTyped(p, a, b) {
-  return p.type === 'timestamp' ? Date.parse(a) - Date.parse(b) : a - b;
+  return p.type === 'timestamp' ? cmp(a, b) : a - b;
 }

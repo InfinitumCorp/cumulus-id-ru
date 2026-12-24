@@ -112,6 +112,14 @@ test('persistence: a correctly digested but invalid state is still refused', asy
   })), code('invalid_snapshot'));
   // A duplicate primary key.
   assert.throws(() => deserializeOntology(reseal((s) => { s.objects.Role.push({ ...s.objects.Role[0] }); })), code('invalid_snapshot'));
+  // An impossible calendar date (Feb 31) in a link timestamp.
+  assert.throws(() => deserializeOntology(reseal((s) => {
+    s.links['Account-has-Role'][0].createdAt = '2026-02-31T00:00:00Z';
+  })), code('invalid_snapshot'));
+  // Impossible calendar dates in the other timestamp-bearing fields.
+  assert.throws(() => deserializeOntology(reseal((s) => { s.history[0].at = '2026-04-31T00:00:00Z'; })), code('invalid_snapshot'));
+  assert.throws(() => deserializeOntology(reseal((s) => { s.metrics[0].createdAt = '2026-02-29T00:00:00Z'; })), code('invalid_snapshot'));
+  assert.throws(() => deserializeOntology(reseal((s) => { s.objectTypes[0].updatedAt = '2026-13-01T00:00:00Z'; })), code('invalid_snapshot'));
   // A bad version number.
   assert.throws(() => deserializeOntology(reseal((s) => { s.metrics[0].version = 0; })), code('invalid_snapshot'));
 });
@@ -133,4 +141,45 @@ test('persistence: a failed write leaves the previous file intact and no temp fi
   writeFileSync(join(dir, 'ontology.json.deadbeefdeadbeef.tmp'), 'x');
   saveOntology(file, r);
   assert.equal(readFileSync(join(dir, 'ontology.json.deadbeefdeadbeef.tmp'), 'utf8'), 'x');
+});
+
+test('a file without a state object is refused with an OntologyError, not a TypeError', () => {
+  const fmt = JSON.parse(serializeOntology(new OntologyRegistry())).format;
+  for (const doc of [{ format: fmt, sha256: 'x' }, { format: fmt, sha256: 'x', state: null }, { format: fmt, sha256: 'x', state: [] }, { format: fmt, sha256: 'x', state: 'a' }]) {
+    assert.throws(() => deserializeOntology(JSON.stringify(doc)), code('invalid_snapshot'));
+  }
+});
+
+test('a file saved with a leading UTF-8 BOM still loads', () => {
+  const r = new OntologyRegistry();
+  assert.ok(deserializeOntology('﻿' + serializeOntology(r)));
+  assert.throws(() => deserializeOntology('﻿'), code('invalid_snapshot'));
+});
+
+test('persistence: non-document inputs are refused with invalid_snapshot', () => {
+  const good = JSON.parse(serializeOntology(populated()));
+  const bad = [
+    '', 'null', '[]', '42', '"text"', '{}',
+    JSON.stringify({ ...good, format: 'other/1' }),
+    JSON.stringify({ ...good, state: [] }),
+    JSON.stringify({ ...good, sha256: 123 }),
+    JSON.stringify({ format: good.format, state: good.state }),
+  ];
+  for (const text of bad) assert.throws(() => deserializeOntology(text), code('invalid_snapshot'), text.slice(0, 40));
+});
+
+test('persistence: saving into a missing directory fails cleanly; loading a non-JSON file is invalid_snapshot', (t) => {
+  const dir = tmp(); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.throws(() => saveOntology(join(dir, 'nope', 'ontology.json'), populated()), (e) => e.code === 'ENOENT');
+  assert.deepEqual(readdirSync(dir), []);
+  const file = join(dir, 'garbage.json');
+  writeFileSync(file, 'not json at all');
+  assert.throws(() => loadOntology(file), code('invalid_snapshot'));
+  assert.throws(() => loadOntology(dir), (e) => e.code === 'EISDIR');
+});
+
+test('persistence: absurdly deep nesting is invalid_snapshot, not a stack overflow', () => {
+  const n = 200000;
+  const text = `{"format":"cumulus-id-ontology-file/1","sha256":"x","state":${'{"a":'.repeat(n)}1${'}'.repeat(n)}}`;
+  assert.throws(() => deserializeOntology(text), code('invalid_snapshot'));
 });

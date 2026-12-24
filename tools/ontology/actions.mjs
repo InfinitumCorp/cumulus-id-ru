@@ -57,7 +57,7 @@ export function normalizePrincipal(p) {
   if (!Array.isArray(roles) || !roles.every((r) => typeof r === 'string' && ROLE.test(r))) fail('invalid_principal', `${p.id}: roles must be snake_case names`);
   const attributes = p.attributes ?? {};
   if (!plain(attributes)) fail('invalid_principal', `${p.id}: attributes must be an object`);
-  const scalar = (v) => ['string', 'number', 'boolean'].includes(typeof v);
+  const scalar = (v) => ['string', 'boolean'].includes(typeof v) || (typeof v === 'number' && Number.isFinite(v));
   for (const [k, v] of Object.entries(attributes)) {
     if (!ATTR.test(k) || !(scalar(v) || (Array.isArray(v) && v.every(scalar)))) fail('invalid_principal', `${p.id}: bad attribute ${k}`);
   }

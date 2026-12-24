@@ -330,14 +330,28 @@ export class LineageGraph {
     for (const e of state.edges) {
       if (!e || typeof e !== 'object' || Object.keys(e).some((k) => !['from', 'to', 'description', 'actor', 'at'].includes(k))) bad('bad edge record');
       if (typeof e.at !== 'string' || !isTs(e.at)) bad('bad edge timestamp');
+      if (typeof e.actor !== 'string') bad('edge actor missing');
       try {
         this.addEdge({ from: e.from, to: e.to, description: e.description, actor: e.actor }, { at: e.at });
       } catch (err) { bad(`${e.from} -> ${e.to}: ${err.message}`); }
       if (e.description !== undefined && this.edges.get(edgeKey(e.from, e.to)).description !== e.description) bad('edge description not canonical');
     }
     for (const l of state.log) {
-      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || typeof l.from !== 'string' || typeof l.to !== 'string'
+      if (!l || typeof l !== 'object' || !['add', 'remove'].includes(l.op) || typeof l.from !== 'string' || typeof l.to !== 'string' || !NODE.test(l.from) || !NODE.test(l.to)
         || typeof l.actor !== 'string' || !ACTOR.test(l.actor) || typeof l.at !== 'string' || !isTs(l.at) || Object.keys(l).length !== 5) bad('bad log entry');
+    }
+    // The audit log must replay to exactly the edge set (add/remove in order).
+    const live = new Set();
+    const added = new Map();
+    for (const l of state.log) {
+      const k = edgeKey(l.from, l.to);
+      if (l.op === 'add') { if (live.has(k)) bad(`log adds ${l.from} -> ${l.to} twice`); live.add(k); added.set(k, l); }
+      else if (!live.delete(k)) bad(`log removes ${l.from} -> ${l.to} which is not live`);
+    }
+    if (live.size !== this.edges.size || [...live].some((k) => !this.edges.has(k))) bad('log does not replay to the recorded edges');
+    for (const k of live) {
+      const e = this.edges.get(k), l = added.get(k);
+      if (e.actor !== l.actor || e.at !== l.at) bad(`log entry for ${e.from} -> ${e.to} disagrees with the edge's actor or timestamp`);
     }
     this.log = state.log.map((l) => Object.freeze({ op: l.op, from: l.from, to: l.to, actor: l.actor, at: l.at }));
   }

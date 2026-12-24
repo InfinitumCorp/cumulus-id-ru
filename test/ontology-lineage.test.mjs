@@ -186,3 +186,134 @@ test('lineage: persisted with the registry, re-validated on load', () => {
     assert.throws(() => deserializeOntology(text), code('invalid_snapshot'));
   }
 });
+
+test('lineage: a snapshot whose log names a malformed node is refused', () => {
+  const r = pipeline();
+  const state = JSON.parse(JSON.stringify(r.exportState()));
+  state.lineage.log[0].from = 'not a node';
+  assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+  state.lineage.log[0].from = 42;
+  assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+  // an array coerces to a valid node string under RegExp.test; it must still be refused
+  state.lineage.log[0].from = [r.lineage.log[0].from];
+  assert.throws(() => OntologyRegistry.fromState(state), /bad log entry/);
+  state.lineage.log[0].from = r.lineage.log[0].from;
+  state.lineage.log[0].to = [r.lineage.log[0].to];
+  assert.throws(() => OntologyRegistry.fromState(state), /bad log entry/);
+});
+
+test('lineage: a snapshot with malformed log entries or shape is refused', () => {
+  const r = pipeline();
+  const fresh = () => JSON.parse(JSON.stringify(r.exportState()));
+  for (const mutate of [
+    (s) => { s.lineage.log[0].actor = 'bad actor!'; },
+    (s) => { s.lineage.log[0].actor = 7; },
+    (s) => { s.lineage.log[0].at = 'yesterday'; },
+    (s) => { s.lineage.log[0].extra = true; },
+    (s) => { s.lineage.log[0] = null; },
+    (s) => { s.lineage.log = {}; },
+    (s) => { s.lineage.edges = 'x'; },
+    (s) => { s.lineage.edges[0].bogus = 1; },
+    (s) => { delete s.lineage.edges[0].actor; },
+    (s) => { s.lineage.edges[0].actor = null; },
+    (s) => { s.lineage.edges[0].from = [s.lineage.edges[0].from]; },
+    (s) => { s.lineage.edges[0].to = [s.lineage.edges[0].to]; },
+    (s) => { s.lineage.edges[0].from = 42; },
+    (s) => { s.lineage.edges[0].description = 5; },
+    (s) => { s.lineage.edges[0].description = ['x']; },
+  ]) {
+    const state = fresh();
+    mutate(state);
+    assert.throws(() => OntologyRegistry.fromState(state), code('invalid_snapshot'));
+  }
+});
+
+test('lineage: maxDepth must be an integer within 1..64 for impact and provenance', () => {
+  const r = pipeline();
+  for (const maxDepth of [65, 1.5, NaN, Infinity, '3', null]) {
+    assert.throws(() => r.lineage.impact('object:Session', { maxDepth }), code('invalid_query'), `impact ${String(maxDepth)}`);
+    assert.throws(() => r.lineage.provenance('object:Session', { maxDepth }), code('invalid_query'), `provenance ${String(maxDepth)}`);
+  }
+  assert.doesNotThrow(() => r.lineage.impact('object:Session', { maxDepth: 64 }));
+  assert.doesNotThrow(() => r.lineage.provenance('object:Session', { maxDepth: 1 }));
+});
+
+test('lineage: a snapshot whose log does not replay to its edges is refused', () => {
+  const r = pipeline();
+  const base = JSON.parse(JSON.stringify(r.exportState()));
+  const dropped = JSON.parse(JSON.stringify(base));
+  dropped.lineage.log.pop(); // an edge with no log entry
+  assert.throws(() => OntologyRegistry.fromState(dropped), code('invalid_snapshot'));
+  const phantom = JSON.parse(JSON.stringify(base));
+  phantom.lineage.log.push({ ...phantom.lineage.log[0], op: 'remove' }); // removes a live edge the snapshot still lists
+  assert.throws(() => OntologyRegistry.fromState(phantom), code('invalid_snapshot'));
+  const dup = JSON.parse(JSON.stringify(base));
+  dup.lineage.log.push({ ...dup.lineage.log[0] }); // adds the same edge twice
+  assert.throws(() => OntologyRegistry.fromState(dup), code('invalid_snapshot'));
+});
+
+test('lineage: a snapshot whose log disagrees with an edge actor or timestamp is refused', () => {
+  const base = JSON.parse(JSON.stringify(pipeline().exportState()));
+  assert.doesNotThrow(() => OntologyRegistry.fromState(JSON.parse(JSON.stringify(base))));
+  const actor = JSON.parse(JSON.stringify(base));
+  actor.lineage.log[0].actor = 'someone-else';
+  assert.throws(() => OntologyRegistry.fromState(actor), code('invalid_snapshot'));
+  const at = JSON.parse(JSON.stringify(base));
+  at.lineage.log[0].at = '2020-01-01T00:00:00.000Z';
+  assert.throws(() => OntologyRegistry.fromState(at), code('invalid_snapshot'));
+});
+
+test('lineage: removeEdge refuses a bad actor without touching the edge or the log', () => {
+  const r = pipeline();
+  const edge = { from: 'object:Account#status', to: 'action:disable_account' };
+  const before = r.lineage.log.length;
+  for (const actor of ['', 'bad actor', 7, null, 'x'.repeat(129)]) {
+    assert.throws(() => r.lineage.removeEdge({ ...edge, actor }), code('invalid_lineage'), `actor ${String(actor)}`);
+  }
+  assert.equal(r.lineage.log.length, before);
+  assert.ok(r.lineage.listEdges().some((e) => e.from === edge.from && e.to === edge.to));
+  r.lineage.removeEdge({ ...edge, actor: 'admin' });
+  const last = r.lineage.log.at(-1);
+  assert.deepEqual([last.op, last.from, last.to, last.actor], ['remove', edge.from, edge.to, 'admin']);
+  assert.equal(r.lineage.log.length, before + 1);
+});
+
+test('lineage: an add/remove/re-add history survives serialize and deserialize', () => {
+  const r = fresh();
+  const L = r.lineage;
+  const e = { from: 'source:pg.sessions#state', to: 'object:Session#status' };
+  L.addEdge({ ...e, actor: 'etl' });
+  L.removeEdge({ ...e, actor: 'admin' });
+  const again = L.addEdge({ ...e, actor: 'etl2' });
+  assert.deepEqual(L.log.map((l) => l.op), ['add', 'remove', 'add']);
+  const back = deserializeOntology(serializeOntology(r));
+  assert.deepEqual(back.lineage.log, L.log);
+  assert.deepEqual(back.lineage.listEdges(), [again]);
+  // the re-added edge's actor/timestamp must come from the latest add, not the first
+  assert.equal(back.lineage.listEdges()[0].actor, 'etl2');
+});
+
+test('lineage: removeEdge of an unknown or malformed edge is not_found and leaves the log alone', () => {
+  const r = fresh();
+  r.lineage.addEdge({ from: 'source:pg.sessions#state', to: 'object:Session#status', actor: 'etl' });
+  const before = r.lineage.log.length;
+  for (const edge of [
+    { from: 'source:pg.sessions#state', to: 'object:Session#ends' },
+    { from: 7, to: null },
+    { from: undefined, to: undefined },
+  ]) assert.throws(() => r.lineage.removeEdge({ ...edge, actor: 'admin' }), code('not_found'));
+  assert.equal(r.lineage.log.length, before);
+  assert.equal(r.lineage.listEdges().length, 1);
+});
+
+test('lineage: exportState returns copies, so mutating it cannot alter the graph or its log', () => {
+  const r = fresh();
+  r.lineage.addEdge({ from: 'source:pg.sessions#state', to: 'object:Session#status', actor: 'etl' });
+  const s = r.lineage.exportState();
+  s.edges[0].actor = 'evil';
+  s.log[0].actor = 'evil';
+  s.edges.push({}); s.log.push({});
+  assert.equal(r.lineage.listEdges()[0].actor, 'etl');
+  assert.equal(r.lineage.log.length, 1);
+  assert.equal(r.lineage.log[0].actor, 'etl');
+});

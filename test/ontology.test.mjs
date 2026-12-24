@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OntologyRegistry, OntologyError } from '../tools/ontology.mjs';
+import { OntologyRegistry, OntologyError, filterMatches } from '../tools/ontology.mjs';
 
 function clock() {
   let n = 0;
@@ -198,4 +198,166 @@ test('metrics: computed with filters and group-by', () => {
   assert.deepEqual(r.computeMetric('people', { filter: [{ property: 'at', op: 'lt', value: '2026-12-20T08:30:00Z' }] }), [{ group: {}, value: 1 }]);
   assert.throws(() => r.computeMetric('people', { groupBy: ['nope'] }), code('invalid_query'));
   assert.throws(() => r.computeMetric('ghost'), code('not_found'));
+});
+
+test('canonicalJson matches JSON semantics for undefined array slots', async () => {
+  const { canonicalJson } = await import('../tools/ontology/registry.mjs');
+  assert.equal(canonicalJson([undefined, 1]), '[null,1]');
+  assert.equal(canonicalJson({ b: [undefined], a: undefined }), '{"b":[null]}');
+});
+
+test('metadata rejects non-finite numbers', () => {
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => reg().registerObjectType({ ...person, metadata: { x: bad } }), code('invalid_definition'));
+  }
+  assert.doesNotThrow(() => reg().registerObjectType({ ...person, metadata: { x: 1.5 } }));
+});
+
+test('timestamp rejects impossible calendar dates', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  const mk = (at) => () => r.validateObject('Person', { id: 'p', at });
+  assert.throws(mk('2026-02-31T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2026-04-31T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2027-02-29T00:00:00Z'), code('invalid_object'));
+  assert.throws(mk('2026-01-01T24:00:00Z'), code('invalid_object')); // hour 24 rolls into the next day
+  assert.doesNotThrow(mk('2028-02-29T00:00:00Z'));
+});
+
+test('ordered filters on string properties fall back to lexical order for impossible ISO-like dates', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Note', primaryKey: 'id', properties: { id: { type: 'string', required: true }, label: 'string' } });
+  r.putObject('Note', { id: 'n', label: '2026-02-31T00:00:00Z' });
+  const [f] = r.normalizeFilter('Note', [{ property: 'label', op: 'gt', value: '2026-02-30T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-02-31T00:00:00Z' }, f), true);
+  const [g] = r.normalizeFilter('Note', [{ property: 'label', op: 'lt', value: '2026-02-30T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-02-31T00:00:00Z' }, g), false);
+});
+
+test('ordered filters distinguish timestamps that differ below one millisecond', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  const [gt] = r.normalizeFilter('Ev', [{ property: 'at', op: 'gt', value: '2026-01-01T00:00:00.0001Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0002Z' }, gt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0001Z' }, gt), false);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0000009Z' }, gt), false);
+  const [lte] = r.normalizeFilter('Ev', [{ property: 'at', op: 'lte', value: '2026-01-01T00:00:00.0001Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.00010Z' }, lte), true);
+});
+
+test('ordered filters compare timestamps across UTC offsets, including sub-millisecond ties', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev2', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  const [gt] = r.normalizeFilter('Ev2', [{ property: 'at', op: 'gt', value: '2026-01-01T03:00:00.0001+03:00' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0002Z' }, gt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T00:00:00.0001Z' }, gt), false);
+  assert.equal(filterMatches({ at: '2025-12-31T23:59:59.9999Z' }, gt), false);
+  const [lt] = r.normalizeFilter('Ev2', [{ property: 'at', op: 'lt', value: '2026-01-01T00:00:00Z' }]);
+  assert.equal(filterMatches({ at: '2026-01-01T02:59:59+03:00' }, lt), true);
+  assert.equal(filterMatches({ at: '2026-01-01T03:00:00+03:00' }, lt), false);
+});
+
+test('timestamp rejects out-of-range seconds, minutes and UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  const mk = (at) => () => r.validateObject('Person', { id: 'p', at });
+  for (const bad of ['2026-01-01T00:00:60Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00+05:60', '2026-01-01T00:00:00', '2026-01-01 00:00:00Z']) {
+    assert.throws(mk(bad), code('invalid_object'), bad);
+  }
+  assert.doesNotThrow(mk('2026-01-01T00:00:00+23:59'));
+  assert.doesNotThrow(mk('2026-01-01T00:00:00-00:00'));
+});
+
+test('min/max timestamp metrics break sub-millisecond ties like ordered filters', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev3', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp' } });
+  r.putObject('Ev3', { id: 'a', at: '2026-01-01T00:00:00.0002Z' });
+  r.putObject('Ev3', { id: 'b', at: '2026-01-01T03:00:00.0001+03:00' });
+  r.registerMetric({ name: 'first3', objectType: 'Ev3', aggregation: 'min', property: 'at' });
+  r.registerMetric({ name: 'last3', objectType: 'Ev3', aggregation: 'max', property: 'at' });
+  assert.deepEqual(r.computeMetric('first3'), [{ group: {}, value: '2026-01-01T03:00:00.0001+03:00' }]);
+  assert.deepEqual(r.computeMetric('last3'), [{ group: {}, value: '2026-01-01T00:00:00.0002Z' }]);
+});
+
+test('min/max metrics order numbers numerically and yield null with no values', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev4', primaryKey: 'id', properties: { id: { type: 'string', required: true }, n: 'number' } });
+  r.registerMetric({ name: 'lo4', objectType: 'Ev4', aggregation: 'min', property: 'n' });
+  r.registerMetric({ name: 'hi4', objectType: 'Ev4', aggregation: 'max', property: 'n' });
+  r.putObject('Ev4', { id: 'a', n: 10 });
+  r.putObject('Ev4', { id: 'b', n: 9 });
+  r.putObject('Ev4', { id: 'c', n: -2.5 });
+  r.putObject('Ev4', { id: 'd' });
+  assert.deepEqual(r.computeMetric('lo4'), [{ group: {}, value: -2.5 }]);
+  assert.deepEqual(r.computeMetric('hi4'), [{ group: {}, value: 10 }]);
+  const empty = reg();
+  empty.registerObjectType({ name: 'Ev4', primaryKey: 'id', properties: { id: { type: 'string', required: true }, n: 'number' } });
+  empty.registerMetric({ name: 'lo4', objectType: 'Ev4', aggregation: 'min', property: 'n' });
+  empty.putObject('Ev4', { id: 'x' });
+  assert.deepEqual(empty.computeMetric('lo4'), [{ group: {}, value: null }]);
+});
+
+test('ordered filters on string properties compare lexically even when values look like timestamps', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Tag', primaryKey: 'id', properties: { id: { type: 'string', required: true }, label: 'string' } });
+  // As instants these are equal (03:00+03:00 == 00:00Z); as plain strings "…03:00:00+03:00" > "…00:00:00Z".
+  const [f] = r.normalizeFilter('Tag', [{ property: 'label', op: 'gt', value: '2026-01-01T00:00:00Z' }]);
+  assert.equal(filterMatches({ label: '2026-01-01T03:00:00+03:00' }, f), true);
+});
+
+test('count_distinct on timestamps counts equal instants once across UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', at: '2026-12-20T09:00:00Z' });
+  r.putObject('Person', { id: '2', at: '2026-12-20T12:00:00+03:00' });
+  r.putObject('Person', { id: '3', at: '2026-12-20T09:00:00.0005Z' });
+  r.registerMetric({ name: 'instants', objectType: 'Person', aggregation: 'count_distinct', property: 'at' });
+  assert.deepEqual(r.computeMetric('instants'), [{ group: {}, value: 2 }]);
+});
+
+test('eq/ne/in filters on timestamps match equal instants across UTC offsets; strings stay exact', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Tm', primaryKey: 'id', properties: { id: { type: 'string', required: true }, at: 'timestamp', label: 'string' } });
+  const o = { at: '2026-12-20T12:00:00+03:00', label: '2026-12-20T12:00:00+03:00' };
+  const f = (property, op, value) => r.normalizeFilter('Tm', [{ property, op, value }])[0];
+  assert.equal(filterMatches(o, f('at', 'eq', '2026-12-20T09:00:00Z')), true);
+  assert.equal(filterMatches(o, f('at', 'ne', '2026-12-20T09:00:00Z')), false);
+  assert.equal(filterMatches(o, f('at', 'in', ['2026-12-21T09:00:00Z', '2026-12-20T09:00:00Z'])), true);
+  assert.equal(filterMatches(o, f('at', 'eq', '2026-12-20T09:00:00.0005Z')), false);
+  assert.equal(filterMatches(o, f('label', 'eq', '2026-12-20T09:00:00Z')), false);
+});
+
+test('groupBy on a timestamp property merges equal instants across UTC offsets', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', at: '2026-12-20T09:00:00Z' });
+  r.putObject('Person', { id: '2', at: '2026-12-20T12:00:00+03:00' });
+  r.putObject('Person', { id: '3', at: '2026-12-20T09:00:00.0005Z' });
+  r.registerMetric({ name: 'n', objectType: 'Person', aggregation: 'count' });
+  const out = r.computeMetric('n', { groupBy: ['at'] });
+  assert.deepEqual(out.map((g) => g.value).sort(), [1, 2]);
+});
+
+test('groupBy results are ordered by typed value: numbers numerically, timestamps chronologically, nulls last', () => {
+  const r = reg();
+  r.registerObjectType(person);
+  r.putObject('Person', { id: '1', age: 10, at: '2026-12-20T10:00:00+03:00' });
+  r.putObject('Person', { id: '2', age: 9, at: '2026-12-20T08:00:00Z' });
+  r.putObject('Person', { id: '3', age: 100 });
+  r.putObject('Person', { id: '4' });
+  r.registerMetric({ name: 'n', objectType: 'Person', aggregation: 'count' });
+  assert.deepEqual(r.computeMetric('n', { groupBy: ['age'] }).map((g) => g.group.age), [9, 10, 100, null]);
+  assert.deepEqual(r.computeMetric('n', { groupBy: ['at'] }).map((g) => g.group.at), ['2026-12-20T10:00:00+03:00', '2026-12-20T08:00:00Z', null]);
+});
+
+test('sum/avg skip missing values: sum is 0 and avg is null when a group has none', () => {
+  const r = reg();
+  r.registerObjectType({ name: 'Ev5', primaryKey: 'id', properties: { id: { type: 'string', required: true }, g: 'string', n: 'number' } });
+  r.registerMetric({ name: 'sum5', objectType: 'Ev5', aggregation: 'sum', property: 'n' });
+  r.registerMetric({ name: 'avg5', objectType: 'Ev5', aggregation: 'avg', property: 'n' });
+  r.putObject('Ev5', { id: 'a', g: 'x', n: 1 });
+  r.putObject('Ev5', { id: 'b', g: 'x', n: 2 });
+  r.putObject('Ev5', { id: 'c', g: 'y' });
+  assert.deepEqual(r.computeMetric('sum5', { groupBy: ['g'] }), [{ group: { g: 'x' }, value: 3 }, { group: { g: 'y' }, value: 0 }]);
+  assert.deepEqual(r.computeMetric('avg5', { groupBy: ['g'] }), [{ group: { g: 'x' }, value: 1.5 }, { group: { g: 'y' }, value: null }]);
 });
