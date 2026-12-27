@@ -38,6 +38,9 @@ Sealing or removing it is future work against the upstream app, tracked as an ex
   by `setup.sh` with Node's CSPRNG, stored hex at `/etc/cumulus-id/inf512-master-key`,
   mode `0600 root:root`. Same handling as the existing OIDC signing key.
 - Never committed, never printed, never copied off the server.
+- `setup.sh` generates it only when the file is missing or empty, and moves it into place only once all
+  128 characters are written. If it is missing or empty while sealed backups exist, `setup.sh` stops:
+  restore the key from a disk snapshot, or move those backups elsewhere.
 - At dump time the backup unit's `ExecStartPre` copies it to `/run/inf512-master-key`
   (`0400 cumulusid`) and the job reads it via `INF512_MASTER_KEY`; it does not sit in the env
   file or any unit file.
@@ -62,22 +65,45 @@ Sealing or removing it is future work against the upstream app, tracked as an ex
   and open fails.
 - XTS requires plaintext ≥ 16 bytes; the tool refuses to seal anything smaller.
 
-## Restoring a backup
+## Checking that backups are still being made
 
-Run as `cumulusid` (it owns the backups directory and the database). The dump is streamed into
-`pg_restore`, so no plaintext copy is written to disk, and the key travels on stdin, not on a
-command line.
+`cumulus-id-backup-check.timer` runs `inf512-backup.mjs status 26` daily at 05:00 UTC, as
+`cumulusid`, without the master key or network access. It fails when the newest dated backup is
+missing, is not an INF5 envelope, or is over 26 hours old. It reads the header only; the MAC is
+checked when the backup is written, and by `verify` with the key. No alert leaves the server:
 
 ```sh
-# on the server
-F=/var/lib/cumulus-id/backups/cumulus_id-20261206.dump.inf5
-open_backup() {
-  sudo cat /etc/cumulus-id/inf512-master-key | sudo -u cumulusid sh -c \
-    'INF512_MASTER_KEY=$(cat) exec /usr/local/bin/node /opt/cumulus-id/inf512/current/scripts/inf512-backup.mjs open "$1" -' sh "$F"
-}
-open_backup | { pg_restore --list; cat >/dev/null; }                             # review first
-open_backup | sudo -u cumulusid pg_restore -h /var/run/postgresql -d cumulus_id --clean
+systemctl --failed
+journalctl -u cumulus-id-backup-check -u cumulus-id-backup -n 50
 ```
+
+## Restoring a backup
+
+Use `scripts/restore.sh` (run from your machine; `FILE` is the full path on the server). The dump is
+streamed into `pg_restore`, so no plaintext copy is written to disk, and the key travels on stdin,
+not on a command line.
+
+```sh
+F=/var/lib/cumulus-id/backups/cumulus_id-20261206.dump.inf5
+ssh cumulus-id-russia "sudo bash -s -- --check $F" < scripts/restore.sh   # try it, change nothing
+ssh cumulus-id-russia "sudo bash -s -- $F" < scripts/restore.sh           # make it the live database
+```
+
+It restores into a new database in one transaction, checks that the accounts table is there, then
+stops `cumulus-id`, renames the live database to `cumulus_id_before_restore_<UTC time>` and the new
+one to `cumulus_id`, starts the service and checks that it answers. If the backup cannot be opened
+or restored, the live database and the service are not touched. Everything newer than the backup is
+only in the kept database. It holds account data and no nightly backup covers it; remove it with
+`sudo -u postgres dropdb <name>` once you no longer need it.
+
+Do not restore with `pg_restore --clean` into the live database: after a later release has added
+tables that reference older ones, it cannot drop the old tables, carries on past the errors and
+leaves the data unrestored or mixed.
+
+Before a deploy switches releases, `setup.sh` copies a fresh backup to
+`backups/predeploy-<sha>/`. Restore it the same way (set `F` to that file; keep the
+file name, it is bound into the envelope). The nightly prune does not touch these copies, so they
+keep account data, including accounts deleted since, until you remove them by hand.
 
 `open FILE OUT` writes `OUT` with mode 0600; delete it as soon as you are done with it.
 `INF512_SRC_SHA` in `scripts/setup.sh` pins the commit the server downloads the sealer from;
@@ -87,13 +113,15 @@ move the pin (to a commit already on `main`) whenever `scripts/inf512-backup.mjs
 
 ## Tests
 
-`node --test test/` runs 16 tests against the frozen KAT vectors
+`node --test test/*.test.mjs tools/inf512/*.test.mjs` checks the frozen KAT vectors
 (`third_party/inf512-v1/vectors/inf512-v1.json`): known answers for SHA-512, HMAC-SHA-512,
 HKDF-SHA-512, GCM (Node + WebCrypto byte-parity), XTS raw blocks, IEEE 1619 vector 10, Argon2id;
 round-trip through the real repo call path; tamper/wrong-key/wrong-info rejection; loud failure on
-missing/garbage master keys; migration idempotence; retention pruning. `bash test/harness.sh` is
-an end-to-end run of the actual CLI (stubbed `pg_dump`): seal → restore byte-identical → tamper →
-wrong key → missing key → legacy migration → prune.
+missing/garbage master keys; verify-before-rename; backups dir safety; backup freshness; migration
+idempotence; retention pruning. It also checks the systemd units in `setup.sh`, the sealer pin and
+`check.sh`, and runs `restore.sh` against a throwaway PostgreSQL (skipped where the server binaries
+are not installed). `bash test/harness.sh` is an end-to-end run of the actual CLI (stubbed `pg_dump`):
+seal → restore byte-identical → tamper → wrong key → missing key → legacy migration → prune.
 
 ## Honest scope: what is deliberately NOT covered
 

@@ -23,6 +23,8 @@
 //                         Refuses (exit 2, before pg_dump runs) a backups dir that is a
 //                         symlink, not a directory, group/world-accessible or not owned
 //                         by the running user (setup.sh creates it 0700 cumulusid)
+//   status [MAX_HOURS]    exit 2 unless the newest dated backup is a sealed envelope written
+//                         within MAX_HOURS (default 26). Needs no key (header only, no MAC)
 //   open FILE [-|OUT]     decrypt an envelope to stdout or OUT
 //   verify FILE           print envelope header facts; with INF512_MASTER_KEY set it
 //                         also authenticates the whole envelope (MAC + info binding),
@@ -30,7 +32,7 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as F from "../third_party/inf512-v1/dist/src/format.js";
@@ -39,6 +41,7 @@ import { openXts, sealXts, tweakFromSector } from "../third_party/inf512-v1/dist
 const PRODUCT = "cumulus-id-ru";
 const PURPOSE = "db-backup";
 const KEEP = 7;
+const MAX_AGE_HOURS = 26; // nightly job + slack
 
 const log = (...m) => console.log("[cumulus-id]", ...m);
 const die = (msg) => {
@@ -156,16 +159,29 @@ function writeAtomic(target, buf) {
 export class Inf512SelfCheckError extends Error {}
 
 /**
- * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the bytes
- * actually on disk have been read back, authenticated (HMAC + id binding) and compared with
+ * Flushes a file or directory to storage. Without this a rename or prune can survive a power cut
+ * while the new backup's bytes do not. Windows cannot open a directory, so that case is skipped.
+ */
+export function flushPath(path, { platform = process.platform } = {}) {
+  const isDir = lstatSync(path).isDirectory();
+  if (isDir && platform === "win32") return;
+  const fd = openSync(path, isDir ? "r" : "r+"); // Windows needs write access to flush a file
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/**
+ * Seals `plain` under `id` and writes it to `target` (0600, atomic), but only after the written
+ * file has been flushed to storage, read back, authenticated (HMAC + id binding) and compared with
  * `plain`. Checked on the temp file before the rename, so a bad seal or a short/corrupt write
  * never replaces an existing file, and callers (prune, legacy plaintext removal) never act on a
- * backup that cannot be restored. `seal` is injectable for tests only.
+ * backup that cannot be restored. The directory is flushed after the rename, before this returns,
+ * so the new name is on storage too. `seal` and `flush` are injectable for tests only.
  */
-export function writeSealedVerified(target, master, plain, id, seal = sealDump) {
+export function writeSealedVerified(target, master, plain, id, seal = sealDump, flush = flushPath) {
   const tmp = `${target}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, seal(master, plain, id), { mode: 0o600, flag: "wx" });
+    flush(tmp);
     let back;
     try { back = openDump(master, readFileSync(tmp), id); }
     catch (e) {
@@ -176,6 +192,7 @@ export function writeSealedVerified(target, master, plain, id, seal = sealDump) 
     back.fill(0);
     if (!same) throw new Inf512SelfCheckError(`${target}: sealed file does not round-trip to the dump`);
     renameSync(tmp, target);
+    flush(dirname(target));
   } finally {
     rmSync(tmp, { force: true });
   }
@@ -301,6 +318,44 @@ function cmdVerify(file) {
   );
 }
 
+/** There is no recent, sealed backup (see checkFreshness). */
+export class Inf512StaleError extends Error {}
+
+/**
+ * Catches a nightly job that silently stopped producing backups. Takes the newest dated backup
+ * by name (cumulus_id-YYYYMMDD; `-legacy` migrations are not counted, their mtime is the
+ * migration time) and requires an INF5 header and an mtime within maxAgeHours. Needs no key, so
+ * it does not authenticate the body; the backup job does that when it writes the file.
+ * Returns { file, ageHours }; throws Inf512StaleError. `now` is injectable for tests.
+ */
+export function checkFreshness(dir, { maxAgeHours = MAX_AGE_HOURS, now = Date.now() } = {}) {
+  const newest = readdirSync(dir).filter((f) => /^cumulus_id-\d{8}\.dump\.inf5$/.test(f)).sort().pop();
+  if (!newest) throw new Inf512StaleError(`no sealed backup in ${dir}`);
+  const file = join(dir, newest);
+  const st = lstatSync(file);
+  if (!st.isFile()) throw new Inf512StaleError(`newest backup ${file} is not a regular file`);
+  if (!isSealed(readFileSync(file))) throw new Inf512StaleError(`newest backup ${file} is not an INF5 envelope`);
+  const ageHours = (now - st.mtimeMs) / 3_600_000;
+  if (ageHours > maxAgeHours) {
+    throw new Inf512StaleError(
+      `newest backup ${file} is ${ageHours.toFixed(1)}h old (limit ${maxAgeHours}h)`);
+  }
+  return { file, ageHours };
+}
+
+function cmdStatus(hours) {
+  const maxAgeHours = hours === undefined ? MAX_AGE_HOURS : Number(hours);
+  if (!Number.isFinite(maxAgeHours) || maxAgeHours <= 0) die(`MAX_HOURS must be a positive number, got '${hours}'`);
+  const dir = dumpDir();
+  try {
+    checkBackupDir(dir);
+    const r = checkFreshness(dir, { maxAgeHours });
+    log(`backup ok: ${r.file}, ${r.ageHours.toFixed(1)}h old (limit ${maxAgeHours}h)`);
+  } catch (e) {
+    die(e instanceof Error ? e.message : String(e));
+  }
+}
+
 /** True when run directly (not imported by tests). */
 function invokedAsMain() {
   const main = process.argv[1];
@@ -312,8 +367,9 @@ if (invokedAsMain()) {
     const [, , cmd, ...args] = process.argv;
     if (cmd === "open") { cmdOpen(...args); }
     else if (cmd === "verify") { cmdVerify(args[0]); }
+    else if (cmd === "status") { cmdStatus(args[0]); }
     else if (cmd === undefined || cmd === "backup") { cmdBackup(); }
-    else die(`unknown command '${cmd}' (use: backup | open FILE [-|OUT] | verify FILE)`);
+    else die(`unknown command '${cmd}' (use: backup | open FILE [-|OUT] | verify FILE | status [MAX_HOURS])`);
   } catch (e) {
     if (e instanceof Inf512KeyError) die(e.message);
     throw e;

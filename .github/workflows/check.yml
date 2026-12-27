@@ -18,7 +18,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -S info scripts/check.sh test/harness.sh scripts/setup.sh
+          shellcheck -S info scripts/check.sh test/harness.sh scripts/setup.sh scripts/restore.sh
   crypto:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
