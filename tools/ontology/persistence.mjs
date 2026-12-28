@@ -9,7 +9,7 @@
 // Zero dependencies; Node >= 20.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, lstatSync, openSync, statSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { OntologyError, OntologyRegistry, canonicalJson } from './registry.mjs';
 
@@ -69,9 +69,15 @@ export function saveOntology(path, registry, { fsync = flush } = {}) {
  * Load a registry from `path`. A missing file returns null (the caller seeds
  * a fresh registry); any other problem throws.
  */
+export const MAX_ONTOLOGY_FILE_BYTES = 64 * 1024 * 1024;
+
 export function loadOntology(path, opts = {}) {
   let text;
-  try { text = readFileSync(path, 'utf8'); } catch (e) {
+  try {
+    const max = opts.maxBytes ?? MAX_ONTOLOGY_FILE_BYTES;
+    if (statSync(path).size > max) throw new OntologyError('invalid_snapshot', `ontology file exceeds ${max} bytes`);
+    text = readFileSync(path, 'utf8');
+  } catch (e) {
     if (e.code === 'ENOENT') return null;
     throw e;
   }
