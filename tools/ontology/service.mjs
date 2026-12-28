@@ -28,6 +28,10 @@ export function loadPrincipals(text) {
   const map = new Map();
   const ids = new Set();
   for (const entry of doc.principals) {
+    // A raw secret in this file defeats the hash-only design: refuse it instead of ignoring it.
+    for (const k of Object.keys(entry ?? {})) {
+      if (!['tokenSha256', 'id', 'roles', 'attributes'].includes(k)) throw new TypeError(`unknown principal field "${k}" (store only tokenSha256)`);
+    }
     const hash = String(entry?.tokenSha256 ?? '').toLowerCase();
     if (!HEX64.test(hash)) throw new TypeError('each principal needs a 64-hex tokenSha256');
     if (map.has(hash)) throw new TypeError('duplicate tokenSha256');
@@ -78,7 +82,6 @@ export function createOntologyService({ dataDir, principals, now } = {}) {
   return { registry, surface, audit, handler, save };
 }
 
-/** Start the service on 127.0.0.1 (never another interface). Resolves to the http.Server. */
 /** Refuse a principals file that group/other users can write (it controls who may run actions). */
 export function assertPrincipalsFileMode(file) {
   const st = statSync(file);
@@ -88,6 +91,7 @@ export function assertPrincipalsFileMode(file) {
   if (st.mode & 0o022) throw new Error('principals file must not be group- or world-writable');
 }
 
+/** Start the service on 127.0.0.1 (never another interface). Resolves to the http.Server. */
 export async function startOntologyService({ dataDir, principalsFile, port = 0 } = {}) {
   assertPrincipalsFileMode(principalsFile);
   const principals = loadPrincipals(readFileSync(principalsFile, 'utf8'));
