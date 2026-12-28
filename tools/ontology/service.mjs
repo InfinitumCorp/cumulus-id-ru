@@ -93,6 +93,7 @@ export function assertPrincipalsFileMode(file) {
 
 /** Start the service on 127.0.0.1 (never another interface). Resolves to the http.Server. */
 export async function startOntologyService({ dataDir, principalsFile, port = 0 } = {}) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('port must be an integer in 0..65535');
   assertPrincipalsFileMode(principalsFile);
   const principals = loadPrincipals(readFileSync(principalsFile, 'utf8'));
   const { handler } = createOntologyService({ dataDir, principals });
