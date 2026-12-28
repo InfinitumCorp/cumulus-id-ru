@@ -75,7 +75,9 @@ export function loadOntology(path, opts = {}) {
   let text;
   try {
     const max = opts.maxBytes ?? MAX_ONTOLOGY_FILE_BYTES;
-    if (statSync(path).size > max) throw new OntologyError('invalid_snapshot', `ontology file exceeds ${max} bytes`);
+    const st = statSync(path);
+    if (!st.isFile()) throw new OntologyError('invalid_snapshot', `${path}: not a regular file`);
+    if (st.size > max) throw new OntologyError('invalid_snapshot', `ontology file exceeds ${max} bytes`);
     text = readFileSync(path, 'utf8');
   } catch (e) {
     if (e.code === 'ENOENT') return null;
