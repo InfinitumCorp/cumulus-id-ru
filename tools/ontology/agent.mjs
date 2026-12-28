@@ -370,7 +370,7 @@ export function createOntologyHttpHandler(surface, { authenticate, prefix = '/on
 
     let principal;
     try { principal = await authenticate(req); } catch { principal = null; }
-    if (!principal) { err(res, 'unauthenticated', 'authentication required'); return true; }
+    if (!principal) { res.setHeader('www-authenticate', 'Bearer realm="ontology"'); err(res, 'unauthenticated', 'authentication required'); return true; }
 
     const method = req.method;
     let body = {};
