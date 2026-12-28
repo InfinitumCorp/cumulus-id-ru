@@ -116,11 +116,21 @@ export async function startOntologyService({ dataDir, principalsFile, port = 0 }
   return server;
 }
 
+/** Stop accepting connections, drop idle keep-alives, and force-close stragglers after graceMs. Resolves once closed. */
+export function shutdownOntologyService(server, { graceMs = 5000 } = {}) {
+  return new Promise((ok) => {
+    const timer = setTimeout(() => server.closeAllConnections(), graceMs);
+    timer.unref();
+    server.close(() => { clearTimeout(timer); ok(); });
+    server.closeIdleConnections();
+  });
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const dataDir = process.env.ONTOLOGY_DATA_DIR;
   const principalsFile = process.env.ONTOLOGY_PRINCIPALS_FILE;
   if (!dataDir || !principalsFile) { console.error('set ONTOLOGY_DATA_DIR and ONTOLOGY_PRINCIPALS_FILE'); process.exit(2); }
   const server = await startOntologyService({ dataDir, principalsFile, port: Number(process.env.ONTOLOGY_PORT ?? 8788) });
-  for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => server.close(() => process.exit(0)));
+  for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => shutdownOntologyService(server).then(() => process.exit(0)));
   console.log(`ontology service on 127.0.0.1:${server.address().port}`);
 }
