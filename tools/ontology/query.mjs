@@ -367,6 +367,7 @@ export class QueryEngine {
     if (!this.policy.has(principal, perm)) fail('policy_denied', `${principal.id} lacks ${perm}`);
     const groupBy = query.groupBy ?? [];
     if (!Array.isArray(groupBy) || !groupBy.every((g) => typeof g === 'string')) fail('invalid_query', 'groupBy must be an array of property names');
+    if (new Set(groupBy).size !== groupBy.length) fail('invalid_query', 'groupBy must not repeat a property');
     const filter = this.#filter(m.objectType, query.filter, `metric ${m.name}`);
     this.#requireReadable(principal, m.objectType, [...groupBy, ...filter.map((f) => f.property)], 'aggregate');
     const rows = this.registry.computeMetric(m.name, {
